@@ -87,8 +87,7 @@ expect_unchanged(enum agx_chip chip, mesa_shader_stage stage, bool preamble)
  * the wait, even though they also read uniforms. */
 TEST(Agx3PixelHoist, UniformChainMovesTileDependentStays)
 {
-   for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-                              AGX_CHIP_G16G}) {
+   for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C}) {
    SCOPED_TRACE(chip);
    hoist_case c;
    build(c, chip, MESA_SHADER_FRAGMENT);
@@ -116,7 +115,7 @@ TEST(Agx3PixelHoist, NothingAfterWaitOrNoWait)
 {
    void *mem = ralloc_context(nullptr);
    agx_shader_key key = {};
-   key.dev.chip = AGX_CHIP_G16G;
+   key.dev.chip = AGX_CHIP_G15G;
    key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
    agx_builder *b = agx_test_builder(mem);
    b->shader->key = &key;
@@ -142,11 +141,11 @@ TEST(Agx3PixelHoist, NothingAfterWaitOrNoWait)
 TEST(Agx3PixelHoist, OtherChipsStagesAndPreamblesUnchanged)
 {
    for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G13X, AGX_CHIP_G14G,
-                              AGX_CHIP_G14X, AGX_CHIP_G17P})
+                              AGX_CHIP_G14X, AGX_CHIP_G16G, AGX_CHIP_G17P})
       expect_unchanged(chip, MESA_SHADER_FRAGMENT, false);
-   expect_unchanged(AGX_CHIP_G16G, MESA_SHADER_COMPUTE, false);
-   expect_unchanged(AGX_CHIP_G16G, MESA_SHADER_VERTEX, false);
-   expect_unchanged(AGX_CHIP_G16G, MESA_SHADER_FRAGMENT, true);
+   expect_unchanged(AGX_CHIP_G15G, MESA_SHADER_COMPUTE, false);
+   expect_unchanged(AGX_CHIP_G15G, MESA_SHADER_VERTEX, false);
+   expect_unchanged(AGX_CHIP_G15G, MESA_SHADER_FRAGMENT, true);
 }
 
 /* A uniform write after the wait stops the scan: nothing after it reads its
@@ -154,7 +153,7 @@ TEST(Agx3PixelHoist, OtherChipsStagesAndPreamblesUnchanged)
 TEST(Agx3PixelHoist, StopsAtUniformWrite)
 {
    hoist_case c;
-   build(c, AGX_CHIP_G16G, MESA_SHADER_FRAGMENT);
+   build(c, AGX_CHIP_G15G, MESA_SHADER_FRAGMENT);
    agx_builder sb = agx_init_builder(c.b->shader, agx_after_instr(c.wait));
    agx_uniform_store(&sb, agx_immediate(0), agx_immediate(4), 0x3);
    const std::vector<agx_instr *> before = order(c.b->shader);
@@ -188,7 +187,7 @@ TEST(Agx3PixelHoist, StaysInsideOccupancyStep)
 {
    void *mem = ralloc_context(nullptr);
    agx_shader_key key = {};
-   key.dev.chip = AGX_CHIP_G16G;
+   key.dev.chip = AGX_CHIP_G15G;
    key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
    agx_builder *b = agx_test_builder(mem);
    b->shader->key = &key;
@@ -257,7 +256,7 @@ TEST(Agx3PixelHoist, NoGrowthWithoutHeadroom)
 {
    void *mem = ralloc_context(nullptr);
    agx_shader_key key = {};
-   key.dev.chip = AGX_CHIP_G16G;
+   key.dev.chip = AGX_CHIP_G15G;
    key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
    agx_builder *b = agx_test_builder(mem);
    b->shader->key = &key;
