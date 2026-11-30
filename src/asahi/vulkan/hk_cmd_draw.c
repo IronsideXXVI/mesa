@@ -10666,7 +10666,7 @@ hk_g17p_local_read_inline_epilog_part(
       HK_LR_REFUSE(part_refusal);
 
    if (disk)
-      hk_part_disk_put(dev, disk_key, part);
+      hk_part_disk_put(dev, disk_key, part, NULL);
    ralloc_free(mem);
    return part;
 
@@ -15876,7 +15876,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_g16_host_eval(&linked_fs->g16_host, (const uint8_t *)&desc->root, v);
       if (memcmp(desc->root.g16_host_unif, v, size)) {
          memcpy(desc->root.g16_host_unif, v, size);
-         desc->root_dirty = true;
+         hk_root_mark_dirty(desc);
       }
    }
 
