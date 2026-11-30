@@ -387,7 +387,8 @@ static_assert(sizeof(((struct hk_root_descriptor_table *)0)->cs) <=
  * buffers, printf address and the rest of the shared tail keep the offsets
  * they have without it, on every chip; only the size of the table grows. */
 static_assert(hk_root_descriptor_offset(g16_host_unif) ==
-                 hk_root_descriptor_offset(mesh_whole) + sizeof(uint32_t),
+                 hk_root_descriptor_offset(fs_depth_clamp) +
+                    sizeof(((struct hk_root_descriptor_table *)0)->fs_depth_clamp),
               "g16_host_unif must directly follow the last shared root field");
 static_assert(sizeof(struct hk_root_descriptor_table) <
                  hk_root_descriptor_offset(g16_host_unif) +
