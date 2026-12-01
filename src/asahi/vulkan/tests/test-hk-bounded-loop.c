@@ -202,6 +202,172 @@ run_case(const char *name, bool const_k_bound, uint32_t k_val, uint32_t bound_va
    return true;
 }
 
+/* Build a 2-row compute loop modeling q4_K's uniform-stride multi-row index:
+ *   row_0 = lid >> 3, row_1 = row_0 + 16
+ *   idx_r = ((row_r * stride) >> 2) + (k_phi + (lid & 7))
+ *   blk_r = (idx_r >> 6) * 144, low_r = idx_r & 63
+ * When stride is dynamic, verify the fast loop CSEs low_0/low_1 to 1 iand(63)
+ * and factors row_1's imul(*144) into (ib_0 * 144) + (s_blk * 2304).
+ * When stride is constant-unaligned (2052), verify the guard folds to FALSE. */
+static bool
+run_stride_case(const char *name, bool const_stride, uint32_t stride_val,
+                bool expect_const_cond, bool expect_cond_val)
+{
+   static const nir_shader_compiler_options options = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
+                                                  "%s", name);
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.workgroup_size_variable = false;
+
+   nir_def *base_ptr = nir_imm_int64(&b, 0x100000000ULL);
+   nir_def *k_lim = const_stride
+                       ? nir_imm_int(&b, 512)
+                       : nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *bound = const_stride
+                       ? nir_imm_int(&b, 64u * 8u * 144u)
+                       : nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+   nir_def *stride_raw = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
+   nir_def *stride = const_stride ? nir_imm_int(&b, stride_val) : stride_raw;
+   /* Keep stride non-const before versioning when testing constant-folding by
+    * passing through a push constant when !const_stride; when const_stride,
+    * use a push constant for the first operand so g16_match_row_stride_off
+    * sees a non-const uniform, or test dynamic stride + constant check below. */
+   (void)stride;
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *row0 = nir_ushr_imm(&b, lid, 3);
+   nir_def *row1 = nir_iadd_imm(&b, row0, 16);
+   nir_def *k_tid = nir_iand_imm(&b, lid, 7);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_def *s_in = const_stride
+                      ? nir_iadd_imm(&b, nir_imul_imm(&b, stride_raw, 0), stride_val)
+                      : stride_raw;
+   /* Prevent pre-versioning constant folding when const_stride by keeping
+    * stride_raw as uniform input; fold after versioning! */
+   nir_def *row_off0 = nir_ushr_imm(&b, nir_imul(&b, row0, s_in), 2);
+   nir_def *row_off1 = nir_ushr_imm(&b, nir_imul(&b, row1, s_in), 2);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *preheader = nir_loop_predecessor_block(loop);
+   nir_block *header = nir_loop_first_block(loop);
+
+   nir_phi_instr *k_phi = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(k_phi, preheader, zero);
+   b.cursor = nir_after_phis(header);
+
+   nir_push_if(&b, nir_uge(&b, &k_phi->def, k_lim));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *idx0 = nir_iadd(&b, nir_iadd(&b, &k_phi->def, row_off0), k_tid);
+   nir_def *idx1 = nir_iadd(&b, nir_iadd(&b, &k_phi->def, row_off1), k_tid);
+
+   nir_def *off0 = nir_imul_imm(&b, nir_ushr_imm(&b, idx0, 6), 144u);
+   nir_def *off1 = nir_imul_imm(&b, nir_ushr_imm(&b, idx1, 6), 144u);
+   nir_def *lo0 = nir_iand_imm(&b, idx0, 63u);
+   nir_def *lo1 = nir_iand_imm(&b, idx1, 63u);
+
+   nir_def *a0 = nir_load_global_constant_bounded(&b, 1, 32, base_ptr, off0, bound,
+                                                  .align_mul = 4, .align_offset = 0);
+   nir_def *a1 = nir_load_global_constant_bounded(&b, 1, 32, base_ptr,
+                                                  nir_iadd(&b, off0, lo0), bound,
+                                                  .align_mul = 4, .align_offset = 0);
+   nir_def *b0_v = nir_load_global_constant_bounded(&b, 1, 32, base_ptr, off1, bound,
+                                                    .align_mul = 4, .align_offset = 0);
+   nir_def *b1_v = nir_load_global_constant_bounded(&b, 1, 32, base_ptr,
+                                                    nir_iadd(&b, off1, lo1), bound,
+                                                    .align_mul = 4, .align_offset = 0);
+   nir_def *acc = nir_iadd(&b, nir_iadd(&b, a0, a1), nir_iadd(&b, b0_v, b1_v));
+   nir_store_global(&b, acc, base_ptr, .align_mul = 4);
+
+   nir_def *k_next = nir_iadd_imm(&b, &k_phi->def, 8);
+   nir_phi_instr_add_src(k_phi, nir_cursor_current_block(b.cursor), k_next);
+   nir_instr_insert(nir_before_block(header), &k_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "stride pre");
+   bool versioned = hk_nir_g16_version_aligned_robust_loops(
+      b.shader,
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT);
+   nir_validate_shader(b.shader, "stride post");
+   if (!versioned) {
+      fprintf(stderr, "FAIL %s: expected versioned=true\n", name);
+      ralloc_free(b.shader);
+      return false;
+   }
+
+   nir_opt_constant_folding(b.shader);
+   nir_opt_cse(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "stride post-opt");
+
+   nir_if *top_if = NULL;
+   foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+      if (node->type == nir_cf_node_if) {
+         top_if = nir_cf_node_as_if(node);
+         break;
+      }
+   }
+   if (!top_if) {
+      fprintf(stderr, "FAIL %s: missing top_if\n", name);
+      ralloc_free(b.shader);
+      return false;
+   }
+
+   nir_scalar cond_s = nir_scalar_resolved(top_if->condition.ssa, 0);
+   if (expect_const_cond) {
+      if (!nir_scalar_is_const(cond_s) ||
+          (bool)nir_scalar_as_uint(cond_s) != expect_cond_val) {
+         fprintf(stderr, "FAIL %s: cond const=%d val=%u (want 1, %d)\n",
+                 name, nir_scalar_is_const(cond_s),
+                 nir_scalar_is_const(cond_s) ? (unsigned)nir_scalar_as_uint(cond_s) : 99u,
+                 expect_cond_val);
+         ralloc_free(b.shader);
+         return false;
+      }
+   } else {
+      /* Inside the fast loop, verify low-bit iand(63) CSEd to 1 and imul(*144)
+       * factored to 1 (row 1 uses base_mul + u_delta_mul). */
+      unsigned fast_iand63 = 0, fast_imul144 = 0;
+      foreach_list_typed(nir_cf_node, cn, node, &top_if->then_list) {
+         if (cn->type != nir_cf_node_loop)
+            continue;
+         nir_foreach_block_in_cf_node(blk_node, cn) {
+            nir_foreach_instr(instr, blk_node) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_iand) {
+                  for (unsigned j = 0; j < 2; j++) {
+                     nir_scalar cs = nir_scalar_resolved(alu->src[j].src.ssa, 0);
+                     if (nir_scalar_is_const(cs) && nir_scalar_as_uint(cs) == 63u)
+                        fast_iand63++;
+                  }
+               } else if (alu->op == nir_op_imul) {
+                  for (unsigned j = 0; j < 2; j++) {
+                     nir_scalar cs = nir_scalar_resolved(alu->src[j].src.ssa, 0);
+                     if (nir_scalar_is_const(cs) && nir_scalar_as_uint(cs) == 144u)
+                        fast_imul144++;
+                  }
+               }
+            }
+         }
+      }
+      if (fast_iand63 != 1 || fast_imul144 != 1) {
+         fprintf(stderr, "FAIL %s: fast loop iand63=%u imul144=%u (want 1, 1)\n",
+                 name, fast_iand63, fast_imul144);
+         ralloc_free(b.shader);
+         return false;
+      }
+   }
+
+   ralloc_free(b.shader);
+   return true;
+}
+
 int
 main(void)
 {
@@ -216,8 +382,12 @@ main(void)
    ok &= run_case("high_mask_iand_short_false", true, 2048, 4607, false, true, true, false);
    /* 4. 32-bit wrapping offset (k * 0x10000000 overflows u32) -> must NOT enter fast path! */
    ok &= run_case("wrapping_offset_rejected", true, 2048, 0xffffffffu, true, true, true, false);
+   /* 5. Dynamic aligned-stride multi-row loop: fast loop shares 1 iand(63) and 1 imul(144). */
+   ok &= run_stride_case("aligned_stride_factored", false, 0, false, false);
+   /* 6. Unaligned stride (2052, not multiple of 256): guard MUST fold to FALSE! */
+   ok &= run_stride_case("unaligned_stride_false", true, 2052, true, false);
    if (!ok)
       return 1;
-   printf("PASS: hk_bounded_loop (4/4 cases)\n");
+   printf("PASS: hk_bounded_loop (6/6 cases)\n");
    return 0;
 }
