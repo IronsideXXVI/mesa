@@ -21,6 +21,7 @@
 #include "shader_enums.h"
 
 #include "asahi/compiler/agx3_ioto_uniform_program.h"
+#include "asahi/compiler/agx_mesh_abi.h"
 #include "hk_agx3_ioto_program_core.h"
 #include "asahi/genxml/agx3_cmdstream.h"
 #include "asahi/lib/agx3_compute_program_core.h"
@@ -365,6 +366,10 @@ struct hk_root_descriptor_table {
     * several), and [0, 1] with it off. */
    float fs_depth_clamp[2];
 
+   /* G17P and M5 mesh draws whose shader spills its outputs
+    * (hk_mesh_info::spill_B): the command buffer's slot pool. */
+   struct agx_mesh_spill_root mesh_spill;
+
    /* Host-evaluated fragment uniforms (hk_linked_shader::g16_host),
     * published to uniform halves [0, 2 * n_out). Must stay the last field
     * (asserted below), so no earlier offset depends on it. */
@@ -387,8 +392,8 @@ static_assert(sizeof(((struct hk_root_descriptor_table *)0)->cs) <=
  * buffers, printf address and the rest of the shared tail keep the offsets
  * they have without it, on every chip; only the size of the table grows. */
 static_assert(hk_root_descriptor_offset(g16_host_unif) ==
-                 hk_root_descriptor_offset(fs_depth_clamp) +
-                    sizeof(((struct hk_root_descriptor_table *)0)->fs_depth_clamp),
+                 hk_root_descriptor_offset(mesh_spill) +
+                    sizeof(((struct hk_root_descriptor_table *)0)->mesh_spill),
               "g16_host_unif must directly follow the last shared root field");
 static_assert(sizeof(struct hk_root_descriptor_table) <
                  hk_root_descriptor_offset(g16_host_unif) +
@@ -927,6 +932,10 @@ struct hk_g17p_bg_eot_cache_entry {
    bool valid;
 };
 
+struct hk_g17p_bg_eot_cache_entry *
+hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
+                         bool incomplete_render_area);
+
 struct hk_render_registers {
    uint32_t width, height, layers;
    uint32_t zls_width, zls_height;
@@ -1204,8 +1213,8 @@ struct hk_g17p_vdm_update_key {
 };
 
 /* A push-constant relocation in a pre-baked AGX3 vertex-stage Ioto template
- * (hk_agx3_direct_draw_fast). Every non-push relocation is already applied to
- * the template bytes; each push-only draw only patches these LDIMM pairs. */
+ * (hk_agx3_direct_draw_fast). Every static relocation is already applied to
+ * the template bytes; each push-dirty draw patches these LDIMM pairs. */
 struct hk_agx3_push_ioto_reloc {
    uint64_t dest[2];
    uint32_t delta;
@@ -1218,26 +1227,56 @@ struct hk_agx3_push_range_sync {
    uint16_t rel_offset;
 };
 
-/* Cached steady-state direct-draw emitter for HAL200 (G17P/G16G) and M5
- * (G17G/G17S/G17C). Validated in O(1) against command-buffer generations on
- * every hk_CmdDraw() / hk_CmdDrawIndexed() call so consecutive draws with
- * unchanged non-push state skip state-flush bookkeeping and emit identical
- * push slices, patched Ioto loaders, VDM state updates, and draw packets
- * directly into the open control stream. */
+/* A root dynamic-buffer relocation in a pre-baked AGX3 vertex-stage Ioto
+ * template (hk_agx3_direct_draw_fast). Patches an LDIMM pair from
+ * dynbuf_ranges[dynbuf_idx] when HK_ROOT_DIRTY_DYNBUF is set. */
+struct hk_agx3_dynbuf_ioto_reloc {
+   uint64_t dest[2];
+   uint32_t delta;
+   uint16_t offset;
+   uint8_t dynbuf_idx;
+   uint8_t short_mask;
+};
+
+struct hk_agx3_dynbuf_range_sync {
+   uint64_t offset;
+   uint16_t descriptor_B;
+   uint16_t size_halfs;
+   uint8_t range;
+};
+
+/* Cached steady-state direct-draw emitter for native AGX3 and M5. It checks
+ * command-buffer generations in O(1) on each hk_CmdDraw() / hk_CmdDrawIndexed()
+ * call so consecutive draws with
+ * unchanged non-bypass state skip state-flush bookkeeping and emit identical
+ * push slices, patched Ioto loaders (push constants and/or dynamic UBO
+ * offsets), VDM state updates, and draw packets directly into the open
+ * control stream. */
 struct hk_agx3_direct_draw_fast {
    struct hk_cs *cs;
    uint64_t cs_chunk_gpu;
    uint64_t dyn_generation;
-   uint64_t non_push_generation;
+   uint64_t non_dynbuf_generation;
    uint64_t vertex_buffer_generation;
    uint64_t root;
    uint32_t sync_epoch;
    uint32_t border_free_stages;
    uint32_t min_lod_free_stages;
+   uint32_t sparse_bda_free_stages;
    uint32_t bind_tail_compact;
+   uint32_t draw_state_offset;
    const struct hk_g17p_gfx_loader *loader;
    const struct hk_g17p_inline_push_loader *inline_push_loader;
    const struct hk_linked_shader *linked_vs;
+
+   /* Fragment and vertex general-root read masks snapshotted at arm time so
+    * bypass draws re-verify hk_root_reads_ignore_dirty() in O(1). */
+   uint64_t fs_dynbuf_reads;
+   uint64_t fs_push_read_dwords;
+   uint64_t vs_dynbuf_reads;
+   uint64_t vs_push_read_dwords;
+   uint8_t fs_root_reads;
+   uint8_t vs_root_reads;
 
    /* The linked vertex program whose bound shaders can never take this path
     * (hk_agx3_direct_draw_fast_shaders_supported()), so draws with it skip
@@ -1265,24 +1304,35 @@ struct hk_agx3_direct_draw_fast {
    uint64_t push_inline_dest[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
    uint16_t push_inline_offset[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
    uint16_t push_inline_byte_off[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
+   struct hk_agx3_dynbuf_ioto_reloc dynbuf_relocs[HK_G17P_PATCH_MAX_RELOCS];
+   struct hk_agx3_dynbuf_range_sync dynbuf_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    uint16_t ioto_length;
    uint16_t push_min_B;
    uint16_t push_size_B;
    uint8_t push_reloc_count;
    uint8_t push_range_count;
    uint8_t push_inline_count;
+   uint8_t dynbuf_reloc_count;
+   uint8_t dynbuf_range_count;
    uint8_t topology;
    bool valid;
    bool indexed;
    bool restart_enable;
    bool emit_restart_record;
-   bool is_hal200;
+   bool is_native_agx3;
+   bool needs_bind_tail_on_vdm_update;
    bool cached_cmd_mem;
+   bool vs_has_general_root;
    bool push_bypass_ready;
    bool push_inline_imm;
+   bool dynbuf_bypass_ready;
 };
 
 struct hk_graphics_state {
+   /* The slot pool of mesh shaders that spill their outputs, as the root
+    * gives it to them (hk_cmd_bind_mesh_spill()); zero until one is bound. */
+   struct agx_mesh_spill_root mesh_spill;
+
    /* A bound graphics program writes external memory. */
    bool shaders_write_memory;
 
@@ -1406,6 +1456,10 @@ struct hk_graphics_state {
    /* Stages bound to a shader compiled without image-view minLod emulation
     * that has an emulating twin to switch to once the device needs it. */
    uint32_t min_lod_free_stages;
+
+   /* Stages bound to an M5 shader compiled without sparse-buffer guards
+    * that has a guarded twin to switch to once a sparse buffer exists. */
+   uint32_t sparse_bda_free_stages;
 
    /* G17P: the twin of the bound fragment shader that reads its per-primitive
     * inputs from the bound mesh shader's records (hk_mesh_fs_twin()), or
@@ -1803,10 +1857,13 @@ struct hk_cs {
    /* The vertex stages read the hoisted preamble after this stream. */
    bool pre_gfx_writes_preamble;
 
-   /* M5: patch sites recorded in this stream (hk_cmd_buffer::alias_sites),
+   /* Patch sites recorded in this stream (hk_cmd_buffer::alias_sites),
     * which a merge moves with its bytes. */
    uint32_t alias_sites;
 
+   /* current just after a barrier record that is a patch site: a later
+    * launch must not drop it (hk_tess_batch_stage()). */
+   void *alias_pin;
    /* AGX2: sparse patch sites recorded in this stream
     * (hk_cmd_buffer::sparse_sites), which a merge moves with its bytes. */
    uint32_t sparse_sites;
@@ -2209,8 +2266,8 @@ struct hk_cs {
       uint8_t viewport_count;
    } g17p_draw_state;
 
-   /* G17P / HAL200: the last complete bind tail published into this VDM
-    * stream.  Every record in that tail latches independently in PPP state,
+   /* Native AGX3: the last complete bind tail published into this VDM stream.
+    * On HAL200 every record in that tail latches independently in PPP state,
     * so a subsequent draw whose only changed tail inputs are the fragment
     * program and/or cull/front-face mode can elide the tail (0 bytes) or emit
     * standalone 8-byte PPP_STATE_UPDATE records for the 28-byte FS and/or
@@ -2313,12 +2370,10 @@ hk_root_only_flush_supported(enum agx_chip chip, const struct hk_cs *cs)
 void *hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
                                  uint64_t target, bool vdm);
 
-/* Moves the patch sites of cmd in [from, from_end), copied to `to` without
- * their first `skip` bytes, which were folded into the record just before
- * `to` (hk_cs_merge_cdm_until()). */
-void hk_cmd_buffer_move_alias_sites(struct hk_cmd_buffer *cmd,
-                                    const void *from, const void *from_end,
-                                    uint8_t *to, size_t skip);
+static inline void hk_cmd_buffer_move_alias_sites(struct hk_cmd_buffer *cmd,
+                                                  const void *from,
+                                                  const void *from_end,
+                                                  uint8_t *to, size_t skip);
 
 /* As hk_cmd_buffer_move_alias_sites(), for the AGX2 sparse patch sites. */
 void hk_cmd_buffer_move_sparse_sites(struct hk_cmd_buffer *cmd,
@@ -2396,6 +2451,11 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       if (b->alias_sites && a->cmd == b->cmd)
          hk_cmd_buffer_move_alias_sites(a->cmd, b->start, b_current, dst,
                                         b_skip);
+      a->alias_pin =
+         b->alias_pin && a->cmd == b->cmd
+            ? dst + ((uint8_t *)b->alias_pin - (uint8_t *)b->start) - b_skip
+         : a->current == dst ? a->alias_pin
+                             : NULL;
       if (b->sparse_sites && a->cmd == b->cmd)
          hk_cmd_buffer_move_sparse_sites(a->cmd, b->start, b_current, dst,
                                          b_skip);
@@ -2432,6 +2492,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->strong_flush_end = b->strong_flush_end;
       a->weak_barrier_end = b->weak_barrier_end;
       a->memory_flush_end = b->memory_flush_end;
+      a->alias_pin = b->alias_pin;
       a->app_dispatch_end = NULL;
    }
 
@@ -2734,6 +2795,10 @@ struct hk_cmd_buffer {
        * pipeline barrier that carries its barriers. */
       bool brl_legacy_event_wait;
 
+      /* A wait for an event the host may set: its barriers name HOST or no
+       * device stage as their source (hk_CmdWaitEvents2()). */
+      bool alias_host_wait;
+
       /* Scoped around direct/indirect AS builds, including their meta blits. */
       bool as_build_recording;
 
@@ -2873,6 +2938,9 @@ struct hk_cmd_buffer {
    bool uses_heap;
    bool heap_slot_assigned;
    uint8_t heap_slot;
+   /* Geometry heap ring slots this recording leases, one bit per slot,
+    * returned by hk_cmd_release_heap_slots() on reset or free. */
+   uint8_t heap_leased;
 
    /* The push descriptor sets hk_meta_begin() saves, each only as long as
     * its layout, stacked in the order nested meta operations begin. */
@@ -2904,7 +2972,7 @@ struct hk_cmd_buffer {
     * reference. */
    struct hk_ioto_arena ioto;
 
-   /* M5 with hk_device::host_alias.dynamic: the application dependencies
+   /* With hk_device::host_alias.dynamic: the application dependencies
     * recorded without memory scope (struct hk_alias_site), written once an
     * import may alias (hk_cdm_alias_scope()). alias_patched (atomic) once
     * they are; alias_registered (atomic) while alias_link is in
@@ -2938,6 +3006,25 @@ struct hk_alias_site {
    uint32_t value;
 };
 
+/* Moves the patch sites of cmd in [from, from_end), copied to `to` without
+ * their first `skip` bytes, which were folded into the record just before
+ * `to` (hk_cs_merge_cdm_until()). */
+static inline void
+hk_cmd_buffer_move_alias_sites(struct hk_cmd_buffer *cmd, const void *from,
+                               const void *from_end, uint8_t *to, size_t skip)
+{
+   util_dynarray_foreach(&cmd->alias_sites, struct hk_alias_site, site) {
+      const uint8_t *word = (const uint8_t *)site->word;
+      if (word < (const uint8_t *)from || word >= (const uint8_t *)from_end)
+         continue;
+
+      /* A site in the folded leading record moves to the trailing record
+       * that absorbed it. */
+      const size_t offset = word - (const uint8_t *)from;
+      site->word = (uint32_t *)(offset < skip ? to - AGX3_CDM_BARRIER_SIZE
+                                              : to + offset - skip);
+   }
+}
 /* A patch site: the stream word of an AGX2 barrier record emitted with the
  * reduced flag word while the device held no sparse resource. `value` is
  * the full-word record, written at submit when a sparse resource exists by
@@ -2949,7 +3036,12 @@ struct hk_sparse_site {
 
 /* Whether an application dependency recorded now needs memory scope: as
  * hk_cdm_alias_scope(), and also, with host_alias.dynamic, in a command
- * buffer that uses events. */
+ * buffer that waits for an event the host may set. Such a wait is the one way
+ * an execution that already started can reach memory aliased after it
+ * started (VUID-vkCmdWaitEvents2-pEvents-03839), and by then the CDM may
+ * have read the records past the wait (about 256 bytes of stream on G17P),
+ * so writing its sites comes too late. Setting an event, as DXVK does for
+ * its event queries, lets nothing in. */
 bool hk_cmd_alias_scope(struct hk_cmd_buffer *cmd);
 
 /* After an application dependency was recorded into cs without memory scope
@@ -4042,6 +4134,7 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
    }
 
    cmd->current_cs.gfx = NULL;
+   hk_agx3_direct_draw_fast_drop(&cmd->state.gfx);
    cmd->state.gfx.render.kept_local_read_barrier = false;
 
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.pre_gfx);
@@ -4161,6 +4254,11 @@ void hk_agx3_multi_draw_ioto_finish(struct hk_cmd_buffer *cmd,
                                     const struct hk_agx3_multi_draw_ioto_tpl *tpl,
                                     uint64_t pipeline_program,
                                     uint64_t draw_params, uint64_t draw_id_ptr);
+
+void hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                 uint16_t draw_id, struct agx_draw draw,
+                                 bool needs_idx_robust, bool geom, bool tess,
+                                 bool adj);
 
 bool hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd,
                                       struct hk_shader *s,
@@ -4549,6 +4647,7 @@ uint64_t hk_apply_conditional_rendering(struct hk_cmd_buffer *cmd,
 
 void hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
                     bool after_gfx);
+void hk_queue_reset_heap(struct hk_cmd_buffer *cmd, uint64_t heap_addr);
 /* Launch libagx_copy_timestamps for count copies in cs, the open
  * timestamp-only compute stream, which is ordered after the stamps they
  * read. */
