@@ -1069,6 +1069,13 @@ if with_tests
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=__vk_errorf']),
     suite : ['asahi'])
+  test('hk_fast_link_cache', executable('hk_fast_link_cache_test',
+    files('tests/test-hk-fast-link-cache.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps, dep_thread], link_with : [libhk],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
   test('hk_tes_query', executable('hk_tes_query_test', files('tests/test-hk-tes-query.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
@@ -1106,6 +1113,12 @@ if with_tests
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
   test('hk_aligned_uadd_sat', executable('hk_aligned_uadd_sat_test',
     files('tests/test-hk-aligned-uadd-sat.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('hk_g16_merge_loads', executable('hk_g16_merge_loads_test',
+    files('tests/test-hk-g16-merge-loads.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
@@ -1613,6 +1626,24 @@ if with_tests
   hk_vulkan_global_priority = executable(
     'hk-vulkan-global-priority',
     files('tests/hk_vulkan_global_priority.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_capture_replay = executable(
+    'brl-vulkan-capture-replay',
+    files('tests/hk_vulkan_capture_replay.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_event_alias = executable(
+    'brl-vulkan-event-alias',
+    files('tests/hk_vulkan_event_alias.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],

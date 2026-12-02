@@ -9216,7 +9216,8 @@ agx_g17p_shift_boundary(agx_builder *b, unsigned shift)
 static agx_index
 agx_g17p_ushr_imm(agx_builder *b, agx_index value, unsigned shift)
 {
-   return agx_ushr(b, value, agx_g17p_shift_boundary(b, shift));
+   assert(shift >= 1 && shift <= 31);
+   return agx_ushr(b, value, agx_immediate(shift));
 }
 
 static agx_index
@@ -9307,8 +9308,8 @@ static agx_instr *
 agx_emit_g17p_ufind_msb(agx_builder *b, agx_index dst, agx_index value)
 {
    /* FT1 on G17P exposes a non-architectural logarithmic intermediate. Find
-    * the top bit with the integer forms already qualified on hardware:
-    * smear the top bit downward, popcount the resulting prefix with SWAR,
+    * the top bit with the grounded integer forms: smear the top bit downward
+    * with immediate SRL + OR, count the resulting prefix with native POPCOUNT,
     * then subtract one. Zero smears/counts to zero and therefore returns -1
     * without a compare or select. */
    assert(value.size == AGX_SIZE_32 && dst.size == AGX_SIZE_32);
@@ -9318,22 +9319,8 @@ agx_emit_g17p_ufind_msb(agx_builder *b, agx_index dst, agx_index value)
    for (unsigned i = 0; i < ARRAY_SIZE(smear_shifts); ++i)
       scan = agx_or(b, scan, agx_g17p_ushr_imm(b, scan, smear_shifts[i]));
 
-   agx_index odd = agx_g17p_and_imm(
-      b, agx_g17p_ushr_imm(b, scan, 1), UINT32_C(0x55555555));
-   scan = agx_iadd(b, scan, agx_neg(odd), 0);
-
-   agx_index pairs_lo = agx_g17p_and_imm(b, scan, UINT32_C(0x33333333));
-   agx_index pairs_hi = agx_g17p_and_imm(
-      b, agx_g17p_ushr_imm(b, scan, 2), UINT32_C(0x33333333));
-   scan = agx_iadd(b, pairs_lo, pairs_hi, 0);
-
-   scan = agx_g17p_and_imm(
-      b, agx_iadd(b, scan, agx_g17p_ushr_imm(b, scan, 4), 0),
-      UINT32_C(0x0f0f0f0f));
-   scan = agx_iadd(b, scan, agx_g17p_ushr_imm(b, scan, 8), 0);
-   scan = agx_iadd(b, scan, agx_g17p_ushr_imm(b, scan, 16), 0);
-
-   agx_index count = agx_g17p_and_imm(b, scan, 0x3f);
+   agx_index count = agx_temp(b->shader, AGX_SIZE_32);
+   agx_popcount_to(b, count, scan);
    return agx_iadd_to(b, dst, count, agx_neg(agx_immediate(1)), 0);
 }
 
@@ -9471,6 +9458,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
          return agx_fmul_to(b, dst, agx_g17p_coerce_f32_src(b, s0),
                             agx_g17p_coerce_f32_src(b, s1));
 
+   case nir_op_ffma_weak:
    case nir_op_ffma:
       if (instr->def.bit_size == 16)
          return agx_hfma_to(b, dst, agx_coerce_f16_src(b, s0),
@@ -14058,7 +14046,7 @@ mem_access_size_align_cb(nir_intrinsic_op intrin, uint8_t bytes,
       bit_size = 8;
    else if ((bytes & 2) || (align == 2))
       bit_size = 16;
-   else if (bit_size >= 32)
+   else if (bit_size >= 32 || (bit_size == 16 && bytes > 8))
       bit_size = 32;
 
    return (nir_mem_access_size_align){
@@ -18504,6 +18492,16 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
    if (post_lower && agx_nir_has_temp_vars(nir))
       post_lower = false;
 
+   /* After the driver's agx_nir_lower_fma_rte(): lower any surviving 32-bit
+    * ffma_weak now, and drop keep_weak_ffma while preprocessing so algebraic
+    * optimization lowers ffma_weak created by later lowering passes too. */
+   NIR_PASS(_, nir, agx_nir_lower_ffma_weak);
+
+   const nir_shader_compiler_options *original_options = nir->options;
+   nir_shader_compiler_options preprocess_options = *original_options;
+   preprocess_options.float_mul_add32 &= ~nir_float_muladd_support_keep_weak_ffma;
+   nir->options = &preprocess_options;
+
    if (shader_quad_control)
       agx_preserve_quad_control(nir);
 
@@ -18711,6 +18709,8 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
        */
       nir->info.shared_element_index_agx = false;
    }
+
+   nir->options = original_options;
 }
 
 void
@@ -20954,6 +20954,10 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    if (key->dev.shader_quad_control)
       agx_preserve_quad_control(nir);
 
+   /* Lowering after preprocessing (interpolation, linked libagx) can still
+    * produce ffma_weak. */
+   NIR_PASS(_, nir, agx_nir_lower_ffma_weak);
+
    agx_compiler_debug = agx_get_compiler_debug();
    char *refusal = agx_refusal_buffer(false);
    if (refusal)
@@ -21014,7 +21018,9 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    const bool native_wide_product = is_agx3 && !key->dev.emit_agx3d;
 
    const nir_shader_compiler_options *original_options = nir->options;
-   nir_shader_compiler_options agx3_options;
+   nir_shader_compiler_options agx3_options = *original_options;
+   agx3_options.float_mul_add32 &= ~nir_float_muladd_support_keep_weak_ffma;
+   nir->options = &agx3_options;
 
    if (!pre_preamble_optimized) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_printf_buffer,
@@ -21098,11 +21104,11 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
       NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
 
-      /* Bit-size and scalar lowering can still emit fdiv here; the
-       * a * frcp(d) rewrite must land before denorm-preserve so the
-       * emitted multiply gets the preserve expansion -- the ordering
-       * .lower_fdiv had inside nir_opt_algebraic.
+      /* Bit-size and scalar lowering can still emit fdiv and ffma_weak here;
+       * lower both before denorm-preserve so emitted multiplies and FMAs get
+       * the preserve expansion -- the ordering nir_opt_algebraic had.
        */
+      NIR_PASS(_, nir, agx_nir_lower_ffma_weak);
       NIR_PASS(_, nir, agx_nir_lower_fdiv_late);
       NIR_PASS(_, nir, agx_nir_lower_denorm_preserve);
 
@@ -21142,7 +21148,6 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
     * Keep the override local to this compile so the other encodings retain
     * their paths and frontends continue sharing agx_nir_options. */
    if (is_agx3) {
-      agx3_options = *original_options;
       if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
           key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
          /* Neither encoding has a bf16 conversion. f2bf rounds to nearest
@@ -21160,7 +21165,6 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          agx3_options.lower_int64_options |= nir_lower_iadd64;
       if (source_imul64)
          agx3_options.lower_int64_options &= ~nir_lower_imul64;
-      nir->options = &agx3_options;
 
       /* Lower the 64-bit multiply BEFORE agx_optimize_nir, not only after. */
       if (source_imul64)
@@ -21169,17 +21173,13 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       /* G18G's generated geometry shaders also add full-width addresses.
        * Apple G17G-family ulong addition uses low/add, carry and high/add;
        * keep that lowering local instead of reaching an ungrounded IADD64. */
-      agx3_options = *original_options;
       agx3_options.lower_int64_options |= nir_lower_iadd64;
-      nir->options = &agx3_options;
    } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2) {
       /* AGX2 has no bf16 conversion instructions. Round f2bf to nearest even;
        * the shared lowering handles exact bf2f widening. */
-      agx3_options = *original_options;
       if (!pre_preamble_optimized)
          NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
       agx3_options.lower_bfloat16_conversions = true;
-      nir->options = &agx3_options;
    }
 
    /* The AGX3B packer admits SR 34/36 in the stages below; AGX3C admits SR 34
@@ -21408,9 +21408,21 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
             NIR_PASS(_, nir, nir_opt_dce);
          }
       }
-      if (is_agx3)
+      if (is_agx3) {
          NIR_PASS(post_opt_progress, nir,
                   agx_nir_reassociate_loop_invariant_eq);
+         /* Gate loop sinking to AGX3B compute shaders: on AGX3C
+          * already-spilling matmul loops it can increase spill/fill traffic
+          * without improving occupancy. */
+         if (is_agx3b && mesa_shader_stage_is_compute(nir->info.stage)) {
+            bool sunk = false;
+            NIR_PASS(sunk, nir, agx_nir_opt_sink_past_loops);
+            if (sunk) {
+               post_opt_progress = true;
+               NIR_PASS(_, nir, nir_opt_dce);
+            }
+         }
+      }
       NIR_PASS(post_opt_progress, nir, agx_nir_opt_licm, regs, cap_rt_compute);
    } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
               nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&

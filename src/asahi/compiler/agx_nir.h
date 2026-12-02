@@ -125,6 +125,7 @@ bool agx_nir_opt_shared_index_reassoc(struct nir_shader *s);
 bool agx_nir_opt_g13x_shared_offsets(struct nir_shader *s);
 bool agx_nir_opt_bitfield_slices(struct nir_shader *s);
 bool agx_nir_reassociate_loop_invariant_eq(struct nir_shader *shader);
+bool agx_nir_opt_sink_past_loops(struct nir_shader *shader);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
 bool agx_nir_opt_licm_agx2_integer(struct nir_shader *shader, unsigned budget);
@@ -411,6 +412,7 @@ bool agx_nir_lower_monolithic_msaa_agx2(struct nir_shader *shader, uint8_t nr_sa
 
 bool agx_nir_lower_denorm_preserve(struct nir_shader *shader);
 bool agx_nir_lower_fma_rte(struct nir_shader *shader, enum agx_chip chip);
+bool agx_nir_lower_ffma_weak(struct nir_shader *shader);
 bool agx_nir_lower_bitfield_u2f(struct nir_shader *shader);
 struct nir_def *agx_nir_fma_rte_fixup(struct nir_builder *b, struct nir_def *a,
                                     struct nir_def *c, struct nir_def *z,
