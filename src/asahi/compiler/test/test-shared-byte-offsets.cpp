@@ -2137,3 +2137,149 @@ TEST(SharedByteOffsets, SinkEpilogueGatedToAgx3b)
    free(out_3c.binary);
    ralloc_free(s_3c);
 }
+
+/* Provably disjoint suffix B-stores before a workgroup barrier interleave into
+ * the prefix A-stores; overlapping ranges, side-effecting ops before the
+ * barrier, and unmovable earlier suffix stores stay untouched. */
+TEST(SharedByteOffsets, InterleaveDisjointSharedStores)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "interleave-disjoint-shared");
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 11264;
+   b.shader->info.shared_element_index_agx = true;
+
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *ptr = nir_imm_int64(&b, 0x10000);
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *a_base = nir_ishl_imm(&b, tid, 1); /* [0, 254] * 2B = [0, 508] */
+      for (unsigned i = 0; i < 6; i++) {
+         nir_def *v = nir_load_global_constant(&b, 2, 16,
+                                               nir_iadd_imm(&b, ptr, i * 4),
+                                               .align_mul = 4);
+         nir_def *idx = nir_u2u16(&b, nir_iadd_imm(&b, a_base, i * 320));
+         nir_store_shared(&b, v, idx, .base = 0, .align_mul = 4);
+      }
+      /* Suffix B-stores at element offsets [1280..1407] * 4B = [5120..5644],
+       * disjoint from A's [0..3712). */
+      nir_def *b_base = nir_iadd_imm(&b, tid, 1280);
+      for (unsigned j = 0; j < 2; j++) {
+         nir_def *v = nir_load_global_constant(&b, 4, 32,
+                                               nir_iadd_imm(&b, ptr, 64 + j * 16),
+                                               .align_mul = 16);
+         nir_def *idx = nir_u2u16(&b, nir_iadd_imm(&b, b_base, j * 640));
+         nir_store_shared(&b, v, idx, .base = 0, .align_mul = 16);
+      }
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+      nir_jump(&b, nir_jump_break);
+   }
+   nir_pop_loop(&b, loop);
+
+   EXPECT_TRUE(agx_nir_interleave_disjoint_shared_stores(b.shader));
+   nir_validate_shader(b.shader, "interleave-disjoint-shared");
+
+   /* Verify B-stores (bit_size 32) were moved ahead of the last A-store. */
+   unsigned seen = 0, b0_pos = 99, b1_pos = 99;
+   nir_foreach_block(blk, b.impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_shared)
+            continue;
+         if (intr->src[0].ssa->bit_size == 32) {
+            if (b0_pos == 99)
+               b0_pos = seen;
+            else
+               b1_pos = seen;
+         }
+         seen++;
+      }
+   }
+   EXPECT_EQ(seen, 8u);
+   EXPECT_LT(b0_pos, 6u);
+   EXPECT_LT(b1_pos, 7u);
+   EXPECT_LT(b0_pos, b1_pos);
+   ralloc_free(b.shader);
+
+   /* Negative case 1: overlapping shared ranges must NOT be interleaved. */
+   nir_builder b2 = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                   "interleave-overlap-shared");
+   b2.shader->info.workgroup_size[0] = 128;
+   b2.shader->info.workgroup_size[1] = 1;
+   b2.shader->info.workgroup_size[2] = 1;
+   b2.shader->info.shared_size = 4096;
+   b2.shader->info.shared_element_index_agx = true;
+
+   nir_def *tid2 = nir_channel(&b2, nir_load_local_invocation_id(&b2), 0);
+   nir_def *ptr2 = nir_imm_int64(&b2, 0x10000);
+   nir_loop *loop2 = nir_push_loop(&b2);
+   {
+      for (unsigned i = 0; i < 6; i++) {
+         nir_def *v = nir_load_global_constant(&b2, 2, 16,
+                                               nir_iadd_imm(&b2, ptr2, i * 4),
+                                               .align_mul = 4);
+         nir_store_shared(&b2, v, nir_u2u16(&b2, tid2), .base = 0,
+                          .align_mul = 4);
+      }
+      nir_barrier(&b2, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+      nir_jump(&b2, nir_jump_break);
+   }
+   nir_pop_loop(&b2, loop2);
+
+   EXPECT_FALSE(agx_nir_interleave_disjoint_shared_stores(b2.shader));
+   nir_validate_shader(b2.shader, "interleave-overlap-shared");
+   ralloc_free(b2.shader);
+
+   /* Negative case 2: if the first suffix B-store cannot move (no global load),
+    * the second suffix B-store must NOT overtake it. */
+   nir_builder b3 = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                   "interleave-no-overtake");
+   b3.shader->info.workgroup_size[0] = 128;
+   b3.shader->info.workgroup_size[1] = 1;
+   b3.shader->info.workgroup_size[2] = 1;
+   b3.shader->info.shared_size = 11264;
+   b3.shader->info.shared_element_index_agx = true;
+
+   nir_def *tid3 = nir_channel(&b3, nir_load_local_invocation_id(&b3), 0);
+   nir_def *ptr3 = nir_imm_int64(&b3, 0x10000);
+   nir_loop *loop3 = nir_push_loop(&b3);
+   {
+      nir_def *a_base = nir_ishl_imm(&b3, tid3, 1);
+      for (unsigned i = 0; i < 6; i++) {
+         nir_def *v = nir_load_global_constant(&b3, 2, 16,
+                                               nir_iadd_imm(&b3, ptr3, i * 4),
+                                               .align_mul = 4);
+         nir_def *idx = nir_u2u16(&b3, nir_iadd_imm(&b3, a_base, (i & 1) * 320));
+         nir_store_shared(&b3, v, idx, .base = 0, .align_mul = 4);
+      }
+      /* First B-store writes a constant (no global load), second writes from
+       * a global load to the same B address: second must NOT overtake first. */
+      nir_def *b_idx = nir_u2u16(&b3, nir_iadd_imm(&b3, tid3, 1280));
+      nir_store_shared(&b3, nir_imm_ivec4(&b3, 1, 2, 3, 4), b_idx, .base = 0,
+                       .align_mul = 16);
+      nir_def *v1 = nir_load_global_constant(&b3, 4, 32,
+                                             nir_iadd_imm(&b3, ptr3, 80),
+                                             .align_mul = 16);
+      nir_store_shared(&b3, v1, b_idx, .base = 0, .align_mul = 16);
+      nir_barrier(&b3, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+      nir_jump(&b3, nir_jump_break);
+   }
+   nir_pop_loop(&b3, loop3);
+
+   EXPECT_FALSE(agx_nir_interleave_disjoint_shared_stores(b3.shader));
+   nir_validate_shader(b3.shader, "interleave-no-overtake");
+   ralloc_free(b3.shader);
+}
