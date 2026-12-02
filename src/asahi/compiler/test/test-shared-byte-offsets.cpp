@@ -2279,7 +2279,59 @@ TEST(SharedByteOffsets, InterleaveDisjointSharedStores)
    }
    nir_pop_loop(&b3, loop3);
 
+   /* Without progress, the pass must leave valid metadata valid. */
+   nir_metadata_require(b3.impl, nir_metadata_instr_index);
    EXPECT_FALSE(agx_nir_interleave_disjoint_shared_stores(b3.shader));
    nir_validate_shader(b3.shader, "interleave-no-overtake");
    ralloc_free(b3.shader);
+}
+
+/* A volatile store keeps its place, and a negative base does not give a byte
+ * range the disjointness test can use. */
+TEST(SharedByteOffsets, InterleaveSharedStoresVolatileAndNegativeBase)
+{
+   for (unsigned variant = 0; variant < 3; variant++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, "interleave-volatile-negative-base");
+      b.shader->info.workgroup_size[0] = 128;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 11264;
+      b.shader->info.shared_element_index_agx = true;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *ptr = nir_imm_int64(&b, 0x10000);
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         /* The A stores write bytes [0, 257]. */
+         for (unsigned i = 0; i < 6; i++) {
+            nir_def *v = nir_load_global_constant(
+               &b, 2, 16, nir_iadd_imm(&b, ptr, i * 4), .align_mul = 4);
+            nir_store_shared(&b, v, nir_u2u16(&b, tid), .base = 0,
+                             .align_mul = 4);
+         }
+         /* The B store writes bytes [5120, 5643], or with the negative base
+          * up to byte 507, which overlaps the A stores. */
+         nir_def *v = nir_load_global_constant(
+            &b, 4, 32, nir_iadd_imm(&b, ptr, 64), .align_mul = 16);
+         nir_store_shared(&b, v,
+                          nir_u2u16(&b, nir_iadd_imm(&b, tid,
+                                                     variant == 2 ? 0 : 1280)),
+                          .base = variant == 2 ? -16 : 0,
+                          .access = variant == 1 ? ACCESS_VOLATILE
+                                                 : (enum gl_access_qualifier)0,
+                          .align_mul = 16);
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+         nir_jump(&b, nir_jump_break);
+      }
+      nir_pop_loop(&b, loop);
+
+      EXPECT_EQ(agx_nir_interleave_disjoint_shared_stores(b.shader),
+                variant == 0);
+      nir_validate_shader(b.shader, "interleave-volatile-negative-base");
+      ralloc_free(b.shader);
+   }
 }

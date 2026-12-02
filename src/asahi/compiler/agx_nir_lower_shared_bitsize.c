@@ -2353,6 +2353,12 @@ store_shared_byte_range(const nir_shader *shader, nir_intrinsic_instr *intr,
    if (elem_bytes == 0 || store_bytes == 0)
       return false;
 
+   /* A volatile store keeps its place. A negative base would wrap byte_lo
+    * above byte_hi. */
+   if ((nir_intrinsic_access(intr) & ACCESS_VOLATILE) ||
+       nir_intrinsic_base(intr) < 0)
+      return false;
+
    uint64_t idx_lo = 0, idx_hi = UINT32_MAX;
    u32_interval(shader, nir_scalar_resolved(intr->src[1].ssa, 0), 8, &idx_lo,
                 &idx_hi);
@@ -2547,11 +2553,10 @@ interleave_disjoint_shared_stores_block(nir_shader *shader, nir_block *block,
    if (nb == 0 || nb >= na)
       return false;
 
+   nir_function_impl *impl = nir_cf_node_get_function(&block->cf_node);
    bool moved_any = false;
    for (unsigned j = 0; j < nb; j++) {
-      unsigned idx = 0;
-      nir_foreach_instr(instr, block)
-         instr->index = idx++;
+      nir_metadata_require(impl, nir_metadata_instr_index);
 
       nir_instr *anchor = stores[j].instr;
       nir_instr *b_st = stores[split + j].instr;
@@ -2587,6 +2592,9 @@ interleave_disjoint_shared_stores_block(nir_shader *shader, nir_block *block,
       nir_instr_remove(b_st);
       nir_instr_insert(cur, b_st);
       moved_any = true;
+
+      /* The moved instructions' indices are stale. */
+      nir_progress(true, impl, nir_metadata_control_flow);
 
       util_dynarray_fini(&closure);
       _mesa_set_destroy(visited, NULL);
