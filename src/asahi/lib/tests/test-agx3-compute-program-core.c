@@ -165,6 +165,70 @@ test_a18_pro_one_dimensional_launch(void)
    return true;
 }
 
+/* Native 1D direct compute launch: G16G keeps CDM word0 bit 19
+ * (subkernel_x_target_workitems) set, while G17P and G15 (HAL200 launch)
+ * clear it for 1D grids. */
+static bool
+test_g16g_one_dimensional_native_launch(void)
+{
+   struct agx3_cdm_direct_template_sources sources;
+   CHECK(agx3_cdm_direct_template_sources_compute(false, false, false,
+                                                  &sources));
+
+   const struct agx3_compute_direct_grid grid_1d = {
+      .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
+      .size = {257, 1, 1},
+      .local_size = {32, 1, 1},
+      .dimensions = 1,
+   };
+   const struct agx3_compute_direct_grid grid_2d = {
+      .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
+      .size = {96, 4, 1},
+      .local_size = {32, 2, 1},
+      .dimensions = 2,
+   };
+
+   const enum agx_chip chips[] = {AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G15G};
+   for (size_t i = 0; i < ARRAY_SIZE(chips); ++i) {
+      const struct agx3_g17p_native_compute_program_desc desc = {
+         .chip = chips[i],
+         .program_va = UINT64_C(0x100000b0000),
+         .shader_va = UINT64_C(0x10000000100),
+         .launch_sources = sources,
+      };
+      struct agx3_compute_program program;
+      CHECK(agx3_g17p_native_compute_program_bind(&desc, &program));
+      if (chips[i] == AGX_CHIP_G15G)
+         program.g15_hal200_launch = true;
+
+      /* Template starts with bit 19 (subkernel_x_target_workitems) set. */
+      CHECK((program.launch_template.word0 & (UINT32_C(1) << 19)) != 0);
+
+      uint8_t data[AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE];
+      struct agx3_compute_dispatch_sink sink = {
+         .data = data, .capacity = sizeof(data), .length = 0,
+      };
+      CHECK(agx3_g17p_native_compute_dispatch_append(&program, &grid_1d,
+                                                     &sink));
+      const uint32_t word0_1d = agx3_cmdstream_load_le32(data);
+      const bool expect_clear = chips[i] != AGX_CHIP_G16G;
+      if (expect_clear) {
+         CHECK((word0_1d & (UINT32_C(1) << 19)) == 0);
+         CHECK(word0_1d == (program.launch_template.word0 & UINT32_C(0xfff1ffff)));
+      } else {
+         CHECK((word0_1d & (UINT32_C(1) << 19)) != 0);
+         CHECK(word0_1d == program.launch_template.word0);
+      }
+
+      /* 2D grids preserve word0 bit 19 on all three chips. */
+      sink.length = 0;
+      CHECK(agx3_g17p_native_compute_dispatch_append(&program, &grid_2d,
+                                                     &sink));
+      CHECK(agx3_cmdstream_load_le32(data) == program.launch_template.word0);
+   }
+   return true;
+}
+
 /* G15 (M3): legacy firmware (RTKit 2419) parses the older launch layout,
  * which has no room for template word 1, so a launch carrying
  * thread-invariant spill is refused there. With the spill-carrying launch
@@ -1095,6 +1159,7 @@ int
 main(void)
 {
    if (!test_prepare_and_launch() || !test_a18_pro_one_dimensional_launch() ||
+       !test_g16g_one_dimensional_native_launch() ||
        !test_g15_hal200_launch() ||
        !test_g17p_native_compute_join() ||
        !test_g17p_prepared_indirect_template_matches_encoder() ||
