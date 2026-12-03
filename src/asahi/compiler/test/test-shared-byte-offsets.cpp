@@ -2335,3 +2335,93 @@ TEST(SharedByteOffsets, InterleaveSharedStoresVolatileAndNegativeBase)
       ralloc_free(b.shader);
    }
 }
+
+/* Real post-lower_address load_agx (with ACCESS_NON_WRITEABLE) and
+ * load_constant_agx B-stores interleave; writable load_agx and shared-memory
+ * ranges exceeding shared_size are rejected. */
+TEST(SharedByteOffsets, InterleaveSharedStoresLoadAgxAndBounds)
+{
+   for (unsigned variant = 0; variant < 3; variant++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, "interleave-load-agx-bounds");
+      b.shader->info.workgroup_size[0] = 128;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 11264;
+      b.shader->info.shared_element_index_agx = true;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *ptr = nir_imm_int64(&b, 0x10000);
+      nir_def *dyn_idx =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         /* A-stores write bytes [0, 257]. */
+         for (unsigned i = 0; i < 6; i++) {
+            nir_def *v = nir_load_agx(
+               &b, 2, 16, ptr, nir_imm_int(&b, i * 2),
+               .access = ACCESS_NON_WRITEABLE, .base = 0,
+               .format = PIPE_FORMAT_R16_UINT);
+            nir_store_shared(&b, v, nir_u2u16(&b, tid), .base = 0,
+                             .align_mul = 4);
+         }
+         /* Variant 0: read-only load_agx + load_constant_agx in [5120, 6155].
+          * Variant 1: writable load_agx (no ACCESS_NON_WRITEABLE) -> bail.
+          * Variant 2: unbounded u16 index with non-zero base -> byte_hi >=
+          * shared_size -> bail. */
+         enum gl_access_qualifier b_acc =
+            variant == 1 ? (enum gl_access_qualifier)0 : ACCESS_NON_WRITEABLE;
+         nir_def *v0 = nir_load_agx(&b, 4, 32, ptr, tid, .access = b_acc,
+                                    .base = 0, .format = PIPE_FORMAT_R32_UINT);
+         nir_def *b0_idx = variant == 2
+                              ? nir_u2u16(&b, dyn_idx)
+                              : nir_u2u16(&b, nir_iadd_imm(&b, tid, 1280));
+         nir_store_shared(&b, v0, b0_idx, .base = variant == 2 ? 5120 : 0,
+                          .align_mul = 16);
+         if (variant == 0) {
+            nir_def *v1 = nir_load_constant_agx(
+               &b, 4, 32, ptr, nir_iadd_imm(&b, tid, 128),
+               .access = ACCESS_NON_WRITEABLE, .base = 0,
+               .format = PIPE_FORMAT_R32_UINT);
+            nir_store_shared(&b, v1,
+                             nir_u2u16(&b, nir_iadd_imm(&b, tid, 1408)),
+                             .base = 0, .align_mul = 16);
+         }
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+         nir_jump(&b, nir_jump_break);
+      }
+      nir_pop_loop(&b, loop);
+
+      EXPECT_EQ(agx_nir_interleave_disjoint_shared_stores(b.shader),
+                variant == 0);
+      nir_validate_shader(b.shader, "interleave-load-agx-bounds");
+
+      if (variant == 0) {
+         unsigned seen = 0, b0_pos = 99, b1_pos = 99;
+         nir_foreach_block(blk, b.impl) {
+            nir_foreach_instr(instr, blk) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_store_shared)
+                  continue;
+               if (intr->src[0].ssa->bit_size == 32) {
+                  if (b0_pos == 99)
+                     b0_pos = seen;
+                  else
+                     b1_pos = seen;
+               }
+               seen++;
+            }
+         }
+         EXPECT_EQ(seen, 8u);
+         EXPECT_LT(b0_pos, 6u);
+         EXPECT_LT(b1_pos, 7u);
+         EXPECT_LT(b0_pos, b1_pos);
+      }
+      ralloc_free(b.shader);
+   }
+}

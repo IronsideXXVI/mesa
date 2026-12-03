@@ -2369,6 +2369,10 @@ store_shared_byte_range(const nir_shader *shader, nir_intrinsic_instr *intr,
    uint64_t base = nir_intrinsic_base(intr);
    *byte_lo = base + idx_lo * scale;
    *byte_hi = base + idx_hi * scale + store_bytes - 1;
+   /* Reject ranges that reach or exceed shared_size so an unbounded index with
+    * a non-zero base cannot wrap and falsely look disjoint from prefix stores. */
+   if (*byte_hi >= shader->info.shared_size)
+      return false;
    return true;
 }
 
@@ -2468,8 +2472,17 @@ collect_shared_store_closure(nir_src *src, void *state)
       if (op == nir_intrinsic_load_global ||
           op == nir_intrinsic_load_global_constant ||
           op == nir_intrinsic_load_global_constant_offset ||
-          op == nir_intrinsic_load_agx || op == nir_intrinsic_load_ssbo)
+          op == nir_intrinsic_load_agx ||
+          op == nir_intrinsic_load_constant_agx ||
+          op == nir_intrinsic_load_ssbo)
          c->saw_global_load = true;
+   }
+
+   /* Cap hoisted closures at 24 instructions to avoid inflating register
+    * pressure across the prefix unpack chain; stop walking once exceeded. */
+   if (c->visited->entries >= 24) {
+      c->ok = false;
+      return false;
    }
 
    _mesa_set_add(c->visited, def);
@@ -2485,6 +2498,8 @@ static bool
 interleave_disjoint_shared_stores_block(nir_shader *shader, nir_block *block,
                                         void *mem_ctx)
 {
+   /* Bounded to 24 stores per pre-barrier block to keep pairwise disjointness
+    * checks small while covering tiled GEMM A/B staging stages. */
    struct {
       nir_instr *instr;
       uint64_t lo, hi;
@@ -2546,6 +2561,9 @@ interleave_disjoint_shared_stores_block(nir_shader *shader, nir_block *block,
       }
    }
 
+   /* Require at least 5 prefix A-stores so the prefix unpack chain is long
+    * enough for hoisted B-tile loads to hide latency, and nb < na so every
+    * hoisted B-store pairs with a distinct prefix A-store anchor. */
    if (split < 5)
       return false;
    unsigned na = split;
