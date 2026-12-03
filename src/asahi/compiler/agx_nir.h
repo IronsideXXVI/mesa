@@ -125,6 +125,7 @@ bool agx_nir_interleave_disjoint_shared_stores(struct nir_shader *s);
 #define G13X_I32_SHARED_INDEX_UNIT_B 16
 bool agx_nir_opt_g13x_shared_offsets(struct nir_shader *s);
 bool agx_nir_opt_bitfield_slices(struct nir_shader *s);
+bool agx_nir_opt_redundant_shift_masks(struct nir_shader *shader);
 bool agx_nir_reassociate_loop_invariant_eq(struct nir_shader *shader);
 bool agx_nir_opt_sink_past_loops(struct nir_shader *shader);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,

@@ -1255,7 +1255,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool sampler_has_lod_bias, bool d3d_nearest_mip,
                             bool coherent_images_in_memory,
                             bool m5_store_window,
-                            bool lower_array_cube_lod_query);
+                            bool lower_array_cube_lod_query,
+                            bool gen5_shadow_gather_border);
 
 bool
 hk_nir_lower_descriptors(nir_shader *nir,
@@ -1268,7 +1269,8 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          bool sampler_has_lod_bias, bool d3d_nearest_mip,
                          bool coherent_images_in_memory,
                          bool m5_store_window,
-                         bool lower_array_cube_lod_query);
+                         bool lower_array_cube_lod_query,
+                         bool gen5_shadow_gather_border);
 
 bool
 hk_nir_lower_sparse_ssbo_derefs(nir_shader *nir,
@@ -1315,6 +1317,10 @@ bool hk_nir_lower_aligned_uadd_sat(nir_shader *nir);
 /* Lower naturally aligned robust2 UBO loads via 64-byte record (or vec4
  * element) bounds checks. */
 bool hk_lower_aligned_ubo_nir(nir_shader *nir, uint8_t static_set_mask);
+
+/* Drop mem/PBE-to-texture fences with no later consumer in the shader, where
+ * the command stream orders image writes between dispatches and passes. */
+bool hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev);
 
 /* Merge adjacent reorderable 32-bit buffer word reads into vector loads. */
 bool hk_nir_merge_buffer_words(nir_shader *nir);
