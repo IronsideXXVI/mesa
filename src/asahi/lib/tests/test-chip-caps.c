@@ -168,6 +168,20 @@ test_pbe_queued_buffer_copy(void)
    }
 }
 
+/* agx_chip_gen9_extended_compression() is scoped to G17P while base Gen9
+ * colour compression stays enabled on G16G and other native AGX3 parts. */
+static void
+test_gen9_extended_compression(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      CHECK_CHIP(agx_chip_gen9_extended_compression(c) == (c == AGX_CHIP_G17P),
+                 c);
+   }
+   CHECK_CHIP(agx_chip_gen9_color_compression(AGX_CHIP_G16G), AGX_CHIP_G16G);
+   CHECK_CHIP(!agx_chip_gen9_extended_compression(AGX_CHIP_G16G), AGX_CHIP_G16G);
+}
+
 int
 main(void)
 {
@@ -179,6 +193,7 @@ main(void)
    test_zls_full_render_bounds();
    test_native_mixed_epilog();
    test_pbe_queued_buffer_copy();
+   test_gen9_extended_compression();
 
    if (failures) {
       fprintf(stderr, "agx_chip_caps: %u of %u checks failed\n", failures,
