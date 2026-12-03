@@ -383,6 +383,23 @@ test_vm_status_mirror_fast_reap(void)
    }
 }
 
+static void
+test_cached_cmd_memory_chip_policy(void)
+{
+   for (int chip = AGX_CHIP_G13G; chip <= AGX_CHIP_UNKNOWN; ++chip) {
+      const enum agx_chip c = (enum agx_chip)chip;
+      struct agx_device dev = { .chip = c };
+      const bool expect_cached =
+         (c == AGX_CHIP_G15G || c == AGX_CHIP_G15S || c == AGX_CHIP_G15C ||
+          c == AGX_CHIP_G17P || c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
+          c == AGX_CHIP_G17C) &&
+         util_has_cache_ops();
+      assert(hk_g17p_cached_cmd_memory(&dev) == expect_cached);
+   }
+   struct agx_device g16g = { .chip = AGX_CHIP_G16G };
+   assert(!hk_g17p_cached_cmd_memory(&g16g));
+}
+
 int
 main(void)
 {
@@ -390,6 +407,7 @@ main(void)
    test_lost_quarantine(AGX_CHIP_G17S, false);
    test_lost_quarantine(AGX_CHIP_G16G, true);
    test_vm_status_mirror_fast_reap();
+   test_cached_cmd_memory_chip_policy();
    puts("hk_cmd_pending: ok");
    return 0;
 }
