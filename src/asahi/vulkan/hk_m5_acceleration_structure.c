@@ -973,6 +973,15 @@ hk_m5_native_build_config(VkDevice device,
    if (state->build_info->mode ==
        VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE;
+   /* Top-level builds sort instances by 64-bit Morton keys (21 bits per axis
+    * instead of 8), as RADV and ANV do for every top-level structure:
+    * instances placed across a world-sized box share cells at 8 bits per
+    * axis, and the sort leaves those in arbitrary order. Updates do not sort.
+    * Every M5 build generates its leaves in hk_build_leaves_batched(), so no
+    * build here takes the fused leaf+Morton path that 64-bit keys rule out. */
+   if (state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
+       state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
+      state->config.u64_keys = true;
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
    /* The upstream runtime always builds the internal topology; the former
@@ -1831,6 +1840,13 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
          hk_device_finish_accel_struct_state(dev);
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
       }
+      if (hk_rt_features_enabled(&dev->vk.enabled_features)) {
+         VkResult result = hk_m5_rt_init(dev);
+         if (result != VK_SUCCESS) {
+            hk_device_finish_accel_struct_state(dev);
+            return result;
+         }
+      }
    }
    return VK_SUCCESS;
 }
@@ -1840,6 +1856,7 @@ hk_device_finish_accel_struct_state(struct hk_device *dev)
 {
    if (!agx_chip_g17_m5(dev->dev.chip))
       return;
+   hk_m5_rt_finish(dev);
    bool table_unmapped = true;
    unsigned page = 0;
    util_dynarray_foreach(&dev->m5_as_table_pages, struct agx_bo *, bo) {
@@ -1956,6 +1973,15 @@ hk_m5_backend_CmdBuildAccelerationStructuresKHR(
          return;
       }
    }
+   /* Flush pending deferred image clears before the split and before
+    * cmd->sync.as_build masks graphics barriers, so later graphics passes
+    * still wait on the clear while overlapping the acceleration-structure
+    * build. */
+   hk_flush_deferred_clears(cmd);
+   hk_sync_end_cs_if_gfx_waits(cmd);
+   const bool was_sync_as_build = cmd->sync.as_build;
+   cmd->sync.as_build = true;
+
    /* A build binds its own compute pipelines and push constants, so the
     * application's compute state has to survive it. */
    struct hk_meta_save save;
@@ -1995,6 +2021,8 @@ hk_m5_backend_CmdBuildAccelerationStructuresKHR(
          &dev->accel_struct_args);
 
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   cmd->sync.as_build = was_sync_as_build;
+   hk_sync_note_as_build_end(cmd);
    free(nonempty_infos);
    free(nonempty_ranges);
 }

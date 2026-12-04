@@ -139,7 +139,7 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
 
    /* The signals also cover these waits, which no ordinal names. */
    hk_gpu_waits_forget_waits(dev, submit->wait_count, submit->waits);
-   return hk_queue_finish_submit_signals(dev, queue, submit, VK_SUCCESS,
+   return hk_queue_finish_submit_signals(dev, queue, submit, 0, VK_SUCCESS,
                                          false, 0, queue_signal_timeline);
 }
 
@@ -390,7 +390,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
                                                 cs->m5_shader_writes_memory);
 
    if ((dev->dev.debug & AGX_DBG_NOCLUSTER) &&
-       dev->dev.chip != AGX_CHIP_G17P) {
+       !agx_chip_native_hal200(dev->dev.chip)) {
       c->flags |= DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING;
    }
 
@@ -2093,8 +2093,14 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
     * zeroing. Tracking last_tail_point closes barrier-tail ordering without
     * permanently disabling the fast path once the tail's source work has
     * completed (queue->sync.tail holds monotonic ordinals that never reset to
-    * 0). Cross-queue resets require a semaphore wait (submit->wait_count > 0)
-    * or host completion.
+    * 0). Only a tail whose second scope holds the stamp raises it: a
+    * dependency into COMPUTE_SHADER alone, as between back-to-back verified
+    * dispatches, orders the next dispatch but not the stamp. Where the
+    * kernel publishes stamps on the host, a carrier for it would cost two
+    * round trips per submission: the carrier waits for the previous
+    * submission's end stamp, and the first command, which follows the
+    * carrier, for the carrier's. Cross-queue resets require a semaphore wait
+    * (submit->wait_count > 0) or host completion.
     *
     * Sparse binds and command buffers are never merged into one submit, so
     * uts_cs != NULL implies !flush_sstt (asserted below). */
@@ -2705,6 +2711,11 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                cmd.intersection_default_program=UINT64_C(0x10010020000);
                cmd.intersection_default_control=UINT64_C(0x16000000000);
             }
+            assert(!cs->m5_native_rq || dev->m5_rt.enabled);
+            if (cs->m5_native_rq && dev->m5_rt.enabled) {
+               header.size = sizeof(cmd);
+               hk_m5_rt_fill_compute(dev, &cmd);
+            }
             if (queue->sync.exact_prior) {
                header.size = sizeof(cmd);
                cmd.prior_vdm = command_prior[HK_SYNC_VDM];
@@ -3109,8 +3120,10 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       (cumulative_signals || queue->sync.serialize) &&
       (!sib_target || kernel_cumulative);
 
+   uint64_t gpu_waits_token = 0;
    if (has_signals && !forward_signals)
-      hk_gpu_waits_begin_submit(dev, submit->signal_count);
+      gpu_waits_token = hk_gpu_waits_begin_submit(dev, submit->signal_count,
+                                                  submit->signals);
 
    VkResult result;
    if (command_count <= max_commands_per_submit(dev)) {
@@ -3126,7 +3139,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    }
    if (has_signals && !forward_signals) {
       result = hk_queue_finish_submit_signals(
-         dev, queue, submit, result, binary_eligible,
+         dev, queue, submit, gpu_waits_token, result, binary_eligible,
          completion_eligible ? queue->drm.timeline_value : 0, NULL);
    }
    hk_cmd_pending_end(dev, pending, queue, result);
@@ -3153,7 +3166,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    }
    if (forward_signals) {
       result = hk_queue_finish_submit_signals(
-         dev, queue, submit, result, binary_eligible,
+         dev, queue, submit, 0, result, binary_eligible,
          completion_eligible ? queue->drm.timeline_value : 0,
          queue_signal_timeline);
    }

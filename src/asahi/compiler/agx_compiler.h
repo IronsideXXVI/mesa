@@ -656,12 +656,6 @@ typedef struct {
    mesa_shader_stage stage;
    struct util_dynarray collect_split_hints;
    bool is_preamble;
-
-   /* G17G second attempt after a packer refusal: keep float constants in
-    * registers instead of inlining them as minifloat immediates. The
-    * register forms of the float ALU, compare-select and compare-branch are
-    * grounded; many immediate shapes are not. */
-   bool agx3_reg_float_consts;
    bool uniforms_written;
    /* The spiller reloaded a value by repeating its device load */
    bool spilled_by_load;
@@ -1410,11 +1404,14 @@ void agx_lower_uniform_sources(agx_context *ctx);
 void agx3_lower_m5_live_scalar_lods(agx_context *ctx);
 void agx_lower_agx3_fma_sources(agx_context *ctx);
 void agx_lower_agx3_immediates(agx_context *ctx);
+bool agx3_merge_m5_word_loads(agx_context *ctx);
 bool agx_lower_agx3_cf_constants(agx_context *ctx);
 void agx_opt_cse(agx_context *ctx);
 bool agx_opt_collect_split(agx_context *ctx);
 void agx_opt_cse_pressure(agx_context *ctx);
 bool agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs);
+bool agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
+                             unsigned file_regs);
 unsigned agx_licm_demand_bound(agx_context *ctx, unsigned demand,
                                unsigned max_possible_regs);
 bool agx_opt_sink_immediates(agx_context *ctx);
@@ -1749,7 +1746,8 @@ bool agx_nir_coalesce_preamble_half_exports(nir_shader *s, unsigned reserved,
 bool agx_nir_place_preamble_handles_low(nir_shader *s, unsigned reserved,
                                          unsigned exports_end,
                                          unsigned *allocated,
-                                        bool load_bases);
+                                         bool load_bases, bool branch_flags,
+                                         bool select_flags);
 bool agx_nir_place_preamble_bases_low(nir_shader *nir, unsigned reserved,
                                       unsigned exports_end,
                                       unsigned *allocated_inout);
@@ -1768,7 +1766,7 @@ void agx_opt_agx3_normflt_byte_pairs(agx_context *ctx);
 void agx_materialize_agx3_alu_constants(agx_context *ctx);
 void agx_lower_agx3_mixed_width_unary(agx_context *ctx);
 void agx_lower_m5_alu_operands(agx_context *ctx);
-bool agx_lower_g17g_retry_float_operands(agx_context *ctx);
+bool agx_lower_agx3c_unsupported_operands(agx_context *ctx);
 bool agx_lower_agx3_g18g_half_icmpsel(agx_context *ctx);
 
 struct agx_cycle_estimate {
