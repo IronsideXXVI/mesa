@@ -5078,6 +5078,8 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
       util_dynarray_init(&cands, NULL);
       set_foreach(loop_blocks, entry) {
          nir_block *blk = (nir_block *)entry->key;
+         if (top_tested && blk == header)
+            continue;
          nir_foreach_instr(instr, blk) {
             if (instr->type != nir_instr_type_alu)
                continue;
@@ -5105,9 +5107,12 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
                if (ui->type != nir_instr_type_alu)
                   continue;
                nir_alu_instr *ualu = nir_instr_as_alu(ui);
+               if (ualu->def.num_components != 1 || ualu->def.bit_size != 32)
+                  continue;
                if (ualu->op != nir_op_ushr || ualu->src[0].src.ssa != &alu->def)
                   continue;
-               nir_scalar b_s = nir_scalar_resolved(ualu->src[1].src.ssa, 0);
+               nir_scalar b_s =
+                  nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), 1);
                if (!nir_scalar_is_const(b_s))
                   continue;
                uint32_t bv = (uint32_t)nir_scalar_as_uint(b_s);
@@ -5125,13 +5130,28 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
                if (ui->type != nir_instr_type_alu)
                   continue;
                nir_alu_instr *ualu = nir_instr_as_alu(ui);
+               if (ualu->def.num_components != 1 || ualu->def.bit_size != 32)
+                  continue;
                if (ualu->op == nir_op_iand) {
                   unsigned o = ualu->src[0].src.ssa == &alu->def ? 1 : 0;
-                  nir_scalar ms = nir_scalar_resolved(ualu->src[o].src.ssa, 0);
+                  nir_scalar ms =
+                     nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), o);
                   if (nir_scalar_is_const(ms) && nir_scalar_as_uint(ms) <= lm)
                      has_low_use = true;
-               } else if (ualu->op == nir_op_ushr && ualu->src[0].src.ssa == &alu->def) {
-                  nir_scalar ks = nir_scalar_resolved(ualu->src[1].src.ssa, 0);
+               } else if (ualu->op == nir_op_ubitfield_extract &&
+                          ualu->src[0].src.ssa == &alu->def) {
+                  nir_scalar off_s =
+                     nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), 1);
+                  nir_scalar bits_s =
+                     nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), 2);
+                  if (nir_scalar_is_const(off_s) && nir_scalar_is_const(bits_s) &&
+                      nir_scalar_as_uint(off_s) + nir_scalar_as_uint(bits_s) <=
+                         best_B)
+                     has_low_use = true;
+               } else if (ualu->op == nir_op_ushr &&
+                          ualu->src[0].src.ssa == &alu->def) {
+                  nir_scalar ks =
+                     nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), 1);
                   if (nir_scalar_is_const(ks) && nir_scalar_as_uint(ks) < best_B)
                      has_low_use = true;
                }
@@ -5304,10 +5324,13 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
          if (ui->type != nir_instr_type_alu)
             continue;
          nir_alu_instr *ualu = nir_instr_as_alu(ui);
+         if (ualu->def.num_components != 1 || ualu->def.bit_size != 32)
+            continue;
 
          if (ualu->op == nir_op_iand) {
             unsigned other = ualu->src[0].src.ssa == c_idx ? 1 : 0;
-            nir_scalar m_s = nir_scalar_resolved(ualu->src[other].src.ssa, 0);
+            nir_scalar m_s =
+               nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), other);
             if (nir_scalar_is_const(m_s) &&
                 (uint32_t)nir_scalar_as_uint(m_s) <= low_mask) {
                nir_src_rewrite(use, c_k);
@@ -5315,15 +5338,18 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
             }
          } else if (ualu->op == nir_op_ubitfield_extract &&
                     ualu->src[0].src.ssa == c_idx) {
-            nir_scalar off_s = nir_scalar_resolved(ualu->src[1].src.ssa, 0);
-            nir_scalar bits_s = nir_scalar_resolved(ualu->src[2].src.ssa, 0);
+            nir_scalar off_s =
+               nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), 1);
+            nir_scalar bits_s =
+               nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), 2);
             if (nir_scalar_is_const(off_s) && nir_scalar_is_const(bits_s) &&
                 nir_scalar_as_uint(off_s) + nir_scalar_as_uint(bits_s) <= si->B) {
                nir_src_rewrite(use, c_k);
                continue;
             }
          } else if (ualu->op == nir_op_ushr && ualu->src[0].src.ssa == c_idx) {
-            nir_scalar k_s = nir_scalar_resolved(ualu->src[1].src.ssa, 0);
+            nir_scalar k_s =
+               nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), 1);
             if (!nir_scalar_is_const(k_s))
                continue;
             uint32_t kv = (uint32_t)nir_scalar_as_uint(k_s);
@@ -5356,18 +5382,22 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
                      if (mi->type != nir_instr_type_alu)
                         continue;
                      nir_alu_instr *malu = nir_instr_as_alu(mi);
+                     if (malu->def.num_components != 1 ||
+                         malu->def.bit_size != 32)
+                        continue;
                      if (malu->op != nir_op_imul && malu->op != nir_op_amul)
                         continue;
                      unsigned mo = malu->src[0].src.ssa == &ualu->def ? 1 : 0;
-                     nir_scalar c_s = nir_scalar_resolved(malu->src[mo].src.ssa, 0);
+                     nir_scalar c_s = nir_scalar_chase_alu_src(
+                        nir_get_scalar(&malu->def, 0), mo);
                      if (!nir_scalar_is_const(c_s))
                         continue;
                      uint32_t cv = (uint32_t)nir_scalar_as_uint(c_s);
                      nir_builder mb = nir_builder_at(nir_before_instr(&malu->instr));
-                     nir_def *base_mul =
-                        malu->op == nir_op_amul
-                           ? nir_amul(&mb, ib_0, nir_imm_int(&mb, cv))
-                           : nir_imul_imm(&mb, ib_0, cv);
+                     /* Always emit wrapping imul: row_base + row_delta can wrap
+                      * 32-bit so ib_0 * cv may overflow even if ib_r * cv does
+                      * not, which would violate nir_op_amul's no-overflow rule. */
+                     nir_def *base_mul = nir_imul_imm(&mb, ib_0, cv);
                      nir_def *u_delta_mul =
                         nir_imul_imm(&ub, s_blk, (uint32_t)(si->row_delta * cv));
                      nir_def_replace(&malu->def,
@@ -5379,23 +5409,30 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
             } else if (kv > 0 && kv < si->B) {
                uint32_t rem_mask = (1u << (si->B - kv)) - 1u;
                bool all_masked = true;
+               bool any_u2 = false;
                nir_foreach_use(u2, &ualu->def) {
+                  any_u2 = true;
                   nir_instr *u2i = nir_src_use_instr(u2);
-                  if (u2i->type != nir_instr_type_alu ||
-                      nir_instr_as_alu(u2i)->op != nir_op_iand) {
+                  if (u2i->type != nir_instr_type_alu) {
                      all_masked = false;
                      break;
                   }
                   nir_alu_instr *u2a = nir_instr_as_alu(u2i);
+                  if (u2a->op != nir_op_iand || u2a->def.num_components != 1 ||
+                      u2a->def.bit_size != 32) {
+                     all_masked = false;
+                     break;
+                  }
                   unsigned o2 = u2a->src[0].src.ssa == &ualu->def ? 1 : 0;
-                  nir_scalar m2 = nir_scalar_resolved(u2a->src[o2].src.ssa, 0);
+                  nir_scalar m2 =
+                     nir_scalar_chase_alu_src(nir_get_scalar(&u2a->def, 0), o2);
                   if (!nir_scalar_is_const(m2) ||
                       (uint32_t)nir_scalar_as_uint(m2) > rem_mask) {
                      all_masked = false;
                      break;
                   }
                }
-               if (all_masked) {
+               if (any_u2 && all_masked) {
                   nir_src_rewrite(use, c_k);
                   continue;
                }
@@ -5721,8 +5758,7 @@ g16_version_aligned_robust_loops(
             all_aligned =
                all_aligned ? nir_iand(&b, all_aligned, in_bounds) : in_bounds;
          } else if (util_is_power_of_two_nonzero(reqs[r].stride)) {
-            reqs[r].n_blocks =
-               nir_ushr_imm(&b, bound_val, ffs(reqs[r].stride) - 1);
+            reqs[r].n_blocks = NULL;
             nir_def *aligned = nir_ieq_imm(
                &b, nir_iand_imm(&b, bound_val, reqs[r].stride - 1), 0);
             all_aligned =
@@ -5899,12 +5935,11 @@ g16_version_aligned_robust_loops(
                   vbase = arr[g].base;
                   vblock = stride_val;
                } else {
-                  /* With bound == n_blocks * stride (guaranteed by all_aligned),
-                   * ib < n_blocks proves ib * stride <= bound - stride without
-                   * 32-bit multiply wrap, so every field in [0, stride - size]
-                   * stays strictly within bound. */
+                  /* With bound % stride == 0 and aligned/non-wrapping stride_val,
+                   * stride_val < bound is exact and compares directly against the
+                   * uniform descriptor bound. */
                   nir_def *valid =
-                     nir_ult(&fb, ib_val, reqs[arr[g].req_idx].n_blocks);
+                     nir_ult(&fb, stride_val, reqs[arr[g].req_idx].bound_val);
                   vbase =
                      nir_bcsel(&fb, valid, arr[g].base,
                                nir_imm_int64(&fb, AGX_ZERO_PAGE_ADDRESS));

@@ -865,13 +865,16 @@ run_nested_loop_hoisted_vec4_and_cross_block(void)
    return ok;
 }
 
-/* Verify that the struct fast loop compares block index ib < n_blocks
- * (not amul(ib, stride) < bound), so an ib whose 32-bit product wraps into
- * [0, bound) (e.g. stride=48, bound=48, ib=0x05555556 -> ib*48 = 32 < 48)
- * folds valid=false and redirects every field load to AGX_ZERO_PAGE_ADDRESS. */
+/* Verify struct fast-loop bounds checking for wrapping block indices:
+ * - Unbounded non-POT strides (e.g. stride=48, ib=0x05555556) are rejected at
+ *   extraction time by g16_extract_struct_load().
+ * - For POT strides (e.g. stride=32, bound=64), 32-bit unsigned wrapping
+ *   (ib << 5) < bound preserves exact GLSL/SPIR-V semantics: ib=0x08000000
+ *   wraps to byte offset 0 < 64 and reads base[0..19], while ib=2 gives byte
+ *   offset 64 >= 64 and folds onto AGX_ZERO_PAGE_ADDRESS. */
 static bool
 run_wrap_ib_case(const char *name, uint32_t stride, uint32_t bound_val,
-                 uint32_t wrap_ib, bool expect_versioned)
+                 uint32_t wrap_ib, bool expect_versioned, bool expect_in_bounds)
 {
    static const nir_shader_compiler_options options = {0};
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
@@ -909,7 +912,9 @@ run_wrap_ib_case(const char *name, uint32_t stride, uint32_t bound_val,
     * loop and the struct fast-loop path versions it. After versioning we plug
     * in wrap_ib for raw_ib to evaluate the emitted fast-loop bounds check. */
    nir_def *ib = nir_load_global(&b, 1, 32, idx_buf, .align_mul = 4);
-   nir_def *rec_off = nir_amul(&b, ib, nir_imm_int(&b, stride));
+   nir_def *rec_off = util_is_power_of_two_nonzero(stride)
+                         ? nir_ishl_imm(&b, ib, ffs(stride) - 1)
+                         : nir_imul_imm(&b, ib, stride);
    nir_def *sum = zero;
    for (unsigned f = 0; f < 5; f++) {
       nir_def *off = f ? nir_iadd_imm(&b, rec_off, f * 4) : rec_off;
@@ -987,9 +992,10 @@ run_wrap_ib_case(const char *name, uint32_t stride, uint32_t bound_val,
       ok = false;
    }
 
-   /* Inside the fast (then) loop, every lowered load_global address must fold
-    * onto AGX_ZERO_PAGE_ADDRESS (valid == false for wrapping ib). */
+   /* Inside the fast (then) loop, check whether each lowered load_global reads
+    * base + f*4 (in-bounds) or folds onto AGX_ZERO_PAGE_ADDRESS (OOB). */
    unsigned fast_raw = 0;
+   uint32_t seen_offsets_mask = 0;
    foreach_list_typed(nir_cf_node, cn, node, &top_if->then_list) {
       nir_foreach_block_in_cf_node(blk, cn) {
          nir_foreach_instr(instr, blk) {
@@ -1000,12 +1006,44 @@ run_wrap_ib_case(const char *name, uint32_t stride, uint32_t bound_val,
                continue;
             fast_raw++;
             nir_scalar addr = nir_scalar_resolved(intr->src[0].ssa, 0);
-            if (!nir_scalar_is_const(addr) ||
-                nir_scalar_as_uint(addr) < AGX_ZERO_PAGE_ADDRESS ||
-                nir_scalar_as_uint(addr) >=
-                   AGX_ZERO_PAGE_ADDRESS + AGX_ZERO_PAGE_SIZE) {
+            if (expect_in_bounds) {
+               if (nir_scalar_is_const(addr) &&
+                   nir_scalar_as_uint(addr) >= AGX_ZERO_PAGE_ADDRESS &&
+                   nir_scalar_as_uint(addr) <
+                      AGX_ZERO_PAGE_ADDRESS + AGX_ZERO_PAGE_SIZE) {
+                  fprintf(stderr,
+                          "FAIL %s: in-bounds wrapped POT load folded to zero page\n",
+                          name);
+                  ok = false;
+               } else if (addr.def == base) {
+                  seen_offsets_mask |= (1u << 0);
+               } else if (nir_scalar_is_alu(addr) &&
+                          nir_scalar_alu_op(addr) == nir_op_iadd) {
+                  nir_scalar a0 = nir_scalar_chase_alu_src(addr, 0);
+                  nir_scalar a1 = nir_scalar_chase_alu_src(addr, 1);
+                  nir_scalar c = a0.def == base ? a1 : (a1.def == base ? a0 : (nir_scalar){0});
+                  if (c.def && nir_scalar_is_const(c) &&
+                      nir_scalar_as_uint(c) <= 16 &&
+                      (nir_scalar_as_uint(c) % 4) == 0) {
+                     seen_offsets_mask |= (1u << (nir_scalar_as_uint(c) / 4));
+                  } else {
+                     fprintf(stderr,
+                             "FAIL %s: in-bounds wrapped POT load has unexpected address\n",
+                             name);
+                     ok = false;
+                  }
+               } else {
+                  fprintf(stderr,
+                          "FAIL %s: in-bounds wrapped POT load not based on descriptor base\n",
+                          name);
+                  ok = false;
+               }
+            } else if (!nir_scalar_is_const(addr) ||
+                       nir_scalar_as_uint(addr) < AGX_ZERO_PAGE_ADDRESS ||
+                       nir_scalar_as_uint(addr) >=
+                          AGX_ZERO_PAGE_ADDRESS + AGX_ZERO_PAGE_SIZE) {
                fprintf(stderr,
-                       "FAIL %s: wrapping ib load did not fold to zero page "
+                       "FAIL %s: OOB load did not fold to zero page "
                        "(is_const=%d val=0x%llx)\n",
                        name, nir_scalar_is_const(addr),
                        nir_scalar_is_const(addr)
@@ -1016,9 +1054,10 @@ run_wrap_ib_case(const char *name, uint32_t stride, uint32_t bound_val,
          }
       }
    }
-   if (fast_raw != 5) {
-      fprintf(stderr, "FAIL %s: expected 5 fast raw loads, got %u\n", name,
-              fast_raw);
+   if (fast_raw != 5 || (expect_in_bounds && seen_offsets_mask != 0x1fu)) {
+      fprintf(stderr,
+              "FAIL %s: expected 5 fast raw loads (offsets=0x1f), got %u (0x%x)\n",
+              name, fast_raw, seen_offsets_mask);
       ok = false;
    }
 
@@ -1165,12 +1204,14 @@ main(void)
    ok &= run_chained_load_supplies_index();
    ok &= run_nested_loop_hoisted_vec4_and_cross_block();
    ok &= run_wrap_ib_case("nonpow2_stride48_wrap_ib_rejected", 48, 48,
-                          0x05555556u, false);
-   ok &= run_wrap_ib_case("pow2_stride32_wrap_ib_rejected", 32, 64,
-                          0x08000000u, true);
+                          0x05555556u, false, false);
+   ok &= run_wrap_ib_case("pow2_stride32_wrap_ib_in_bounds", 32, 64,
+                          0x08000000u, true, true);
+   ok &= run_wrap_ib_case("pow2_stride32_oob_ib_zero_page", 32, 64,
+                          2u, true, false);
    ok &= run_two_loops_ranges_reset_case();
    if (!ok)
       return 1;
-   printf("hk_aligned_robust_loop_test: PASS (16/16 cases)\n");
+   printf("hk_aligned_robust_loop_test: PASS (17/17 cases)\n");
    return 0;
 }
