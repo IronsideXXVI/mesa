@@ -7,6 +7,48 @@
 #include "util/u_cpu_detect.h"
 #include "util/u_debug.h"
 
+static inline bool
+hk_upload_caches_enabled(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip) ||
+          agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
+}
+
+static inline struct hk_cmd_bo *
+hk_uploader_find_bo(const struct hk_uploader *uploader, const void *cpu)
+{
+   const uintptr_t p = (uintptr_t)cpu;
+   if (uploader->current_bo) {
+      struct hk_cmd_bo *bo = uploader->current_bo;
+      const uintptr_t base = (uintptr_t)bo->map;
+      if (bo->size <= UINTPTR_MAX - base && p >= base && p < base + bo->size)
+         return bo;
+   }
+   if (!list_is_empty(&uploader->bos)) {
+      struct hk_cmd_bo *bo =
+         list_last_entry(&uploader->bos, struct hk_cmd_bo, link);
+      const uintptr_t base = (uintptr_t)bo->map;
+      if (bo->size <= UINTPTR_MAX - base && p >= base && p < base + bo->size)
+         return bo;
+   }
+   return NULL;
+}
+
+static inline void
+hk_cmd_bo_mark_dirty(struct hk_cmd_bo *bo, uint32_t start, uint32_t size)
+{
+   if (!size)
+      return;
+   const uint32_t end = MIN2(bo->size, start + size);
+   if (bo->dirty_start == bo->dirty_end) {
+      bo->dirty_start = start;
+      bo->dirty_end = end;
+   } else {
+      bo->dirty_start = MIN2(bo->dirty_start, start);
+      bo->dirty_end = MAX2(bo->dirty_end, end);
+   }
+}
+
 static struct agx_ptr
 hk_pool_root_alloc(struct hk_cmd_buffer *cmd, uint32_t size,
                    uint32_t alignment, bool *cpu_cached_out)
@@ -31,14 +73,14 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
    struct hk_root_descriptor_table *root = &desc->root;
    const bool verify = unlikely(dev->dev.debug & AGX_DBG_VERIFY);
 
-   /* A compute shader's measured root prefix (hk_compile_nir()), or a native
-    * HAL200/M5 graphics pipeline's measured prefix; zero for an unmeasured
+   /* A compute shader's measured root prefix (hk_compile_nir()), or an
+    * AGX2/AGX3 graphics pipeline's measured prefix; zero for an unmeasured
     * shader, which takes the whole table. */
    size_t root_size = sizeof(*root);
    if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
       if (cs_shader)
          root_size = hk_shader_root_size(cs_shader);
-   } else if (agx_chip_native_or_m5(dev->dev.chip) &&
+   } else if (hk_upload_caches_enabled(dev->dev.chip) &&
               bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
       root_size = MIN2(root_size, hk_gfx_root_descriptor_size(cmd));
    }
@@ -127,15 +169,32 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
       memcpy((uint8_t *)root_ptr.cpu + tail_B, (const uint8_t *)root + tail_B,
              root_size - tail_B);
 
-   /* CPU write-back roots need explicit CPU-to-GPU publication. Clean the
-    * written head/tail while hot in L1 (skipping the unused dynamic_buffers
-    * hole); vkEndCommandBuffer completes all recorded root cleans with a
-    * single fence before submission can consume them. */
+   /* CPU write-back roots need explicit CPU-to-GPU publication. When the
+    * upload is contiguous (no unused dynamic_buffers hole), defer cleaning
+    * to hk_cmd_buffer_publish_cached_uploads() so adjacent roots clean each
+    * cache line once linearly after stores drain instead of stalling per
+    * upload. Uploads with a hole still clean only the written head/tail. */
    if (root_cached && util_has_cache_ops()) {
-      util_flush_range_no_fence(root_ptr.cpu, head_B);
-      if (tail_B < root_size)
+      if (tail_B >= root_size) {
+         struct hk_cmd_bo *root_bo =
+            hk_uploader_find_bo(&cmd->uploader.root, root_ptr.cpu);
+         if (likely(root_bo != NULL)) {
+            const uint32_t rel_off =
+               (uint32_t)((const uint8_t *)root_ptr.cpu -
+                          (const uint8_t *)root_bo->map);
+            hk_cmd_bo_mark_dirty(root_bo, rel_off, (uint32_t)root_size);
+            cmd->uploader.root.needs_clean = true;
+         } else if (hk_uploader_find_bo(&cmd->uploader.main, root_ptr.cpu)) {
+            /* Main uploader BOs are cleaned in full at command-buffer publish. */
+            cmd->uploader.main.needs_clean = true;
+         } else {
+            util_flush_range_no_fence(root_ptr.cpu, root_size);
+         }
+      } else {
+         util_flush_range_no_fence(root_ptr.cpu, head_B);
          util_flush_range_no_fence((uint8_t *)root_ptr.cpu + tail_B,
-                                  root_size - tail_B);
+                                   root_size - tail_B);
+      }
    }
 
    desc->uploaded_root = root_ptr;
@@ -177,7 +236,7 @@ hk_cmd_upload_constants(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    assert(stage < MESA_SHADER_STAGES);
    if (s->constant_data_id &&
        cmd->state.constant_data[stage].id == s->constant_data_id &&
-       agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip)) {
+       hk_upload_caches_enabled(hk_cmd_buffer_device(cmd)->dev.chip)) {
       hk_upload_stat(cmd, constant_reuses, 1);
       return cmd->state.constant_data[stage].addr;
    }
@@ -201,7 +260,7 @@ hk_cmd_upload_draw_params(struct hk_cmd_buffer *cmd, uint32_t first,
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const bool reuse_enabled =
-      agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip);
+      hk_upload_caches_enabled(hk_cmd_buffer_device(cmd)->dev.chip);
    uint32_t params[] = {first, first_instance};
    const uint32_t hash =
       ((first * 2654435761u) ^ (first_instance * 2246822519u)) >> 28;
@@ -247,7 +306,7 @@ hk_cmd_upload_draw_id(struct hk_cmd_buffer *cmd, uint32_t draw_id)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const bool reuse_enabled =
-      agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip);
+      hk_upload_caches_enabled(hk_cmd_buffer_device(cmd)->dev.chip);
    struct hk_draw_id_cache_entry *entry =
       &cmd->draw_id_cache[draw_id & (ARRAY_SIZE(cmd->draw_id_cache) - 1u)];
 

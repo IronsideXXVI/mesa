@@ -673,6 +673,31 @@ main(void)
    assert(spirv_local_size_x(refit_direct, refit_direct_B) ==
           HK_AGX3_GEN1_NODE_GROUP_LANES);
 
+   /* GEN1 planner variants: fused single-workgroup builds run 256-lane
+    * workgroups and omit DRAW_INDIRECT barriers when no unfused build is
+    * present in the batch. */
+   size_t plan_B, plan_pairs_B, plan_fused_B, plan_fused_pairs_B;
+   const uint32_t *plan = hk_gen1_agx3_plan_spirv(false, false, &plan_B);
+   const uint32_t *plan_pairs =
+      hk_gen1_agx3_plan_spirv(false, true, &plan_pairs_B);
+   const uint32_t *plan_fused =
+      hk_gen1_agx3_plan_spirv(true, false, &plan_fused_B);
+   const uint32_t *plan_fused_pairs =
+      hk_gen1_agx3_plan_spirv(true, true, &plan_fused_pairs_B);
+   assert(plan && plan_pairs && plan_fused && plan_fused_pairs);
+   assert(plan != plan_pairs && plan_fused != plan_fused_pairs &&
+          plan != plan_fused);
+   assert(spirv_local_size_x(plan, plan_B) == 64u);
+   assert(spirv_local_size_x(plan_pairs, plan_pairs_B) == 64u);
+   assert(spirv_local_size_x(plan_fused, plan_fused_B) ==
+          HK_AGX3_PLAN_FUSED_GROUP_SIZE);
+   assert(spirv_local_size_x(plan_fused_pairs, plan_fused_pairs_B) ==
+          HK_AGX3_PLAN_FUSED_GROUP_SIZE);
+   assert(!hk_agx3_plan_barrier_needs_indirect(false, false));
+   assert(!hk_agx3_plan_barrier_needs_indirect(true, false));
+   assert(!hk_agx3_plan_barrier_needs_indirect(false, true));
+   assert(hk_agx3_plan_barrier_needs_indirect(true, true));
+
    /* GEN1 refit scheduling policy: small/medium updates fuse every inner level
     * and envelope into one direct workgroup; larger updates fuse the top three
     * levels plus envelope and keep aligned prepare grids. */
@@ -726,6 +751,42 @@ main(void)
    assert(!hk_agx3_refit_uses_direct_triangles(true, true, 1, 1024, 2048));
    assert(!hk_agx3_refit_uses_direct_triangles(true, true, 1, 0, 0));
    assert(!hk_agx3_refit_uses_direct_triangles(true, true, 1, 8193, 8193));
+   static_assert(sizeof(struct hk_agx3_envelope_args) == 64,
+                 "batched envelope task ABI");
+   static_assert(sizeof(struct hk_agx3_envelope_batch_args) == 16,
+                 "batched envelope push-constant ABI");
+   static_assert(sizeof(struct hk_agx3_refit_args) == 152,
+                 "batched refit-save task ABI");
+   static_assert(sizeof(struct hk_agx3_refit_save_batch_args) == 24,
+                 "batched refit-save push-constant ABI");
+   assert(hk_agx3_refit_uses_direct_multi_triangles(true, true, 1, 2048, 2048));
+   assert(hk_agx3_refit_uses_direct_multi_triangles(true, true, 4, 6000, 6000));
+   assert(hk_agx3_refit_uses_direct_multi_triangles(true, true, 8, 8192, 8192));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 0, 0, 0));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(false, true, 2, 2048, 2048));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, false, 2, 2048, 2048));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 2, 1024, 2048));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 2, 8193, 8193));
+   /* Single update with two raw geometries [0, 128] (one non-empty):
+    * direct_single is false (raw geometryCount == 2) while direct_multi is
+    * true, so batch_direct must run to avoid falling through to the ordinary
+    * leaf encoder with skipped prepare/place scratch state. */
+   {
+      const bool single_0_128 =
+         hk_agx3_refit_uses_direct_triangles(true, true, 2, 0, 128);
+      const bool multi_0_128 =
+         hk_agx3_refit_uses_direct_multi_triangles(true, true, 1, 128, 128);
+      assert(!single_0_128 && multi_0_128);
+      assert(hk_agx3_refit_uses_batch_direct(1, !single_0_128));
+      const bool single_128 =
+         hk_agx3_refit_uses_direct_triangles(true, true, 1, 128, 128);
+      const bool multi_128 =
+         hk_agx3_refit_uses_direct_multi_triangles(true, true, 1, 128, 128);
+      assert(single_128 && multi_128);
+      assert(!hk_agx3_refit_uses_batch_direct(1, !single_128));
+      assert(hk_agx3_refit_uses_batch_direct(2, false));
+      assert(!hk_agx3_refit_uses_batch_direct(0, false));
+   }
 
    /* The layouts differ exactly where the formats do. */
    struct hk_agx3_as_layout g, m;
@@ -759,8 +820,12 @@ main(void)
    check_program(&blocks_first->refit_encode, &records_first->refit_encode);
    check_program(&blocks_first->refit_encode_triangles,
                  &records_first->refit_encode_triangles);
+   check_program(&blocks_first->refit_encode_triangles_batched,
+                 &records_first->refit_encode_triangles_batched);
    check_program(&blocks_first->refit_encode_direct,
                  &records_first->refit_encode_direct);
+   check_program(&blocks_first->refit_encode_direct_batched,
+                 &records_first->refit_encode_direct_batched);
    check_m5_updateable_hploc_config();
 
    return 0;

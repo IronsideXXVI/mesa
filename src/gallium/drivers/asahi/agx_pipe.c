@@ -1780,6 +1780,8 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
    }
 
    struct agx_batch *batch = agx_get_batch(ctx);
+   if (unlikely(!batch))
+      return;
 
    if (unlikely(!agx_render_condition_check(ctx)))
       return;
@@ -2277,6 +2279,14 @@ agx_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
    struct agx_screen *screen = agx_screen(ctx->base.screen);
 
    agx_flush_all(ctx, "Gallium flush");
+
+   /* On async-submit queues, retire any already-completed batches so fence
+    * error statuses are observed promptly even when a flush submits no new
+    * work. */
+   if (ctx->async_submit) {
+      while (agx_cleanup_batches(ctx) >= 0)
+         ;
+   }
 
    if ((flags & PIPE_FLUSH_END_OF_FRAME) &&
        unlikely(screen->dev.debug & AGX_DBG_PERF)) {
@@ -2966,6 +2976,8 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
 
       if (aligned_16) {
          struct agx_batch *batch = agx_get_compute_batch(agx_context(pipe));
+         if (unlikely(!batch))
+            return;
          agx_batch_init_state(batch);
          agx_batch_writes_range(batch, agx_resource(resource), offset, size);
          libagx_fill_uint4(batch, agx_2d(size / 16, 1), AGX_BARRIER_ALL,
@@ -2974,6 +2986,8 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
          return;
       } else if (aligned_4 && clear_value_size <= 4) {
          struct agx_batch *batch = agx_get_compute_batch(agx_context(pipe));
+         if (unlikely(!batch))
+            return;
          agx_batch_init_state(batch);
          agx_batch_writes_range(batch, agx_resource(resource), offset, size);
          libagx_fill(batch, agx_1d(size / 4), AGX_BARRIER_ALL,
@@ -3218,9 +3232,12 @@ agx_get_device_vendor(struct pipe_screen *pscreen)
 static const char *
 agx_get_name(struct pipe_screen *pscreen)
 {
-   struct agx_device *dev = agx_device(pscreen);
+   struct agx_screen *screen = agx_screen(pscreen);
 
-   return dev->name;
+   if (screen->renderer_name[0])
+      return screen->renderer_name;
+
+   return screen->dev.name;
 }
 
 static void
@@ -3972,6 +3989,13 @@ agx_screen_create(int fd, struct renderonly *ro,
     */
    if (driQueryOptionb(config->options, "asahi_no_fp16"))
       agx_screen->dev.debug |= AGX_DBG_NO16;
+
+   if (driQueryOptionb(config->options, "asahi_hide_apple_renderer")) {
+      const struct agx_device *dev = &agx_screen->dev;
+      snprintf(agx_screen->renderer_name, sizeof(agx_screen->renderer_name),
+               "AGX G%u%c %02X", dev->params.gpu_generation,
+               dev->params.gpu_variant, dev->params.gpu_revision + 0xA0);
+   }
 
    /* G18G's packer has grounded half-precision forms for only part of what
     * mediump lowering produces (half FSEL/ADD/FMA with immediates or abs

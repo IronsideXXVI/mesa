@@ -75,20 +75,10 @@ enum agx_chip_cap {
     AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |                   \
     AGX_CAP_VARYING_OUTPUT_128)
 
-/* What the single-die M5 parts (G17G, G17S, G17C) share. */
+/* What the M5 parts (G17G, G17S, G17C, G17D) share. */
 #define AGX_CAPS_M5                                                            \
    (AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |                     \
     AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_VARYING_OUTPUT_128)
-
-/* G17D partitions AGX_CAPS_M5 into measured capabilities (enabled) and
- * unmeasured exclusions (kept off until measured on J775D). */
-#define AGX_CAPS_G17D_MEASURED (AGX_CAP_SPARSE_BINDING)
-
-#define AGX_CAPS_G17D_EXCLUDED                                                 \
-   (AGX_CAP_SPARSE_RESIDENCY_3D | AGX_CAP_DESCRIPTOR_BUFFER |                  \
-    AGX_CAP_VARYING_OUTPUT_128)
-
-#define AGX_CAPS_G17D AGX_CAPS_G17D_MEASURED
 
 /*
  * One row per chip of AGX_CHIPS, in the same order: chip, capabilities.
@@ -100,11 +90,17 @@ enum agx_chip_cap {
    X(G14X, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
    X(G15P, 0, __VA_ARGS__)                                                     \
    X(G15G, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
-   X(G15S, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
+   X(G15S,                                                                     \
+     AGX_CAPS_NATIVE | AGX_CAP_GEN9_2D_COMPRESSION |                           \
+        AGX_CAP_GEN9_INTERCHANGE | AGX_CAP_VARYING_OUTPUT_128,                 \
+     __VA_ARGS__)                                                              \
    X(G15C, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G15D, 0, __VA_ARGS__)                                                     \
    X(G16P, 0, __VA_ARGS__)                                                     \
-   X(G16G, AGX_CAPS_NATIVE | AGX_CAP_GEN9_INTERCHANGE, __VA_ARGS__)            \
+   X(G16G,                                                                     \
+     AGX_CAPS_NATIVE | AGX_CAP_GEN9_2D_COMPRESSION |                           \
+        AGX_CAP_GEN9_INTERCHANGE | AGX_CAP_VARYING_OUTPUT_128,                 \
+     __VA_ARGS__)                                                              \
    X(G16S, 0, __VA_ARGS__)                                                     \
    X(G16C, 0, __VA_ARGS__)                                                     \
    X(G17P, AGX_CAPS_G17P, __VA_ARGS__)                                         \
@@ -112,7 +108,7 @@ enum agx_chip_cap {
    X(G17G, AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY, __VA_ARGS__)          \
    X(G17S, AGX_CAPS_M5, __VA_ARGS__)                                           \
    X(G17C, AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY, __VA_ARGS__)          \
-   X(G17D, AGX_CAPS_G17D, __VA_ARGS__)                                         \
+   X(G17D, AGX_CAPS_M5, __VA_ARGS__)                                           \
    X(G18G, AGX_CAP_ZLS_FULL_RENDER_BOUNDS | AGX_CAP_NATIVE_MIXED_EPILOG,       \
      __VA_ARGS__)
 

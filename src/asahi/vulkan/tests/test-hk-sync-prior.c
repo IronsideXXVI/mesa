@@ -899,6 +899,143 @@ test_xfer_write_order(void)
 }
 
 static void
+test_xfer_bounds_and_fast_reject(void)
+{
+   struct hk_cmd_buffer *cmd = new_cmd();
+
+   /* Empty state: bounds [0, 0) and latest == NULL; normal, empty, and wrapped
+    * ranges all fast-reject and match slow scan identically. */
+   T("xfer bounds empty init",
+     cmd->sync.xfer_min_lo == 0 && cmd->sync.xfer_max_hi == 0 &&
+        cmd->sync.xfer_latest_cs == NULL);
+   T("xfer empty rejects all shapes",
+     hk_sync_xfer_match(cmd, 0, UINT64_MAX, NULL) == NULL &&
+        hk_sync_xfer_match(cmd, 0x1000, 0x1000, NULL) == NULL &&
+        hk_sync_xfer_match(cmd, 0x2000, 0x1000, NULL) == NULL &&
+        hk_sync_xfer_match_all(cmd, NULL) == NULL);
+
+   /* Record three disjoint writes; verify tight [xfer_min_lo, xfer_max_hi) and
+    * xfer_latest_cs. */
+   struct hk_cs *w1 = xfer_write(cmd, 0x20000, 0x30000, false);
+   struct hk_cs *w2 = xfer_write(cmd, 0x80000, 0x90000, false);
+   struct hk_cs *w3 = xfer_write(cmd, 0x10000, 0x18000, false);
+   T("xfer bounds enclose all three writes",
+     cmd->sync.xfer_min_lo == 0x10000 && cmd->sync.xfer_max_hi == 0x90000 &&
+        cmd->sync.xfer_latest_cs == w3);
+
+   /* Fast-reject outside bounding box, including touching half-open boundaries,
+    * empty ranges, and wrapped [hi < lo) ranges; compare inline vs slow scan. */
+   struct {
+      uint64_t lo, hi;
+      struct hk_cs *expect;
+   } cases[] = {
+      /* Below / touching min_lo */
+      {0x0, 0x10000, NULL},
+      {0x0, 0xffff, NULL},
+      /* Above / touching max_hi */
+      {0x90000, 0xa0000, NULL},
+      {UINT64_MAX - 16, UINT64_MAX, NULL},
+      /* Gap inside bounding box between writes */
+      {0x18000, 0x20000, NULL},
+      {0x30000, 0x80000, NULL},
+      /* Exact boundary overlaps */
+      {0xffff, 0x10001, w3},
+      {0x17fff, 0x18000, w3},
+      {0x20000, 0x20001, w1},
+      {0x2ffff, 0x30001, w1},
+      {0x80000, 0x80001, w2},
+      {0x8ffff, 0x90001, w2},
+      /* Multi-write span selects highest seq */
+      {0x10000, 0x90000, w3},
+      {0x25000, 0x85000, w2},
+      /* Empty ranges inside and outside writes */
+      {0x10000, 0x10000, NULL},
+      {0x14000, 0x14000, NULL},
+      {0x50000, 0x50000, NULL},
+      {0x90000, 0x90000, NULL},
+      /* Wrapped ranges (lo > hi): conservatively match latest transfer stream */
+      {0x90000, 0x10000, w3},
+      {0x25000, 0x15000, w3},
+      {0x12000, 0x10000, w3},
+      {0x12000, 0x11000, w3},
+      {UINT64_MAX, 0, w3},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct hk_cs *fast = hk_sync_xfer_match(cmd, cases[i].lo, cases[i].hi, NULL);
+      struct hk_cs *slow =
+         hk_sync_xfer_match_slow(cmd, cases[i].lo, cases[i].hi, NULL);
+      T("xfer match parity with slow scan",
+        fast == slow && fast == cases[i].expect);
+   }
+
+   /* Existing `best` earlier or later than a match is preserved on fast-reject. */
+   T("xfer fast-reject preserves caller best",
+     hk_sync_xfer_match(cmd, 0x0, 0x10000, w2) == w2);
+   T("xfer match_all returns latest",
+     hk_sync_xfer_match_all(cmd, NULL) == w3 &&
+        hk_sync_xfer_match_all(cmd, w1) == w3);
+
+   /* Widening an existing note updates bounding box. */
+   cmd->sync.xfer_depth = 1;
+   cmd->sync.xfer_dst = (struct hk_sync_xfer_dst){
+      .lo = 0x90000, .hi = 0xa0000, .valid = true};
+   hk_sync_note_xfer_write(cmd, w2);
+   cmd->sync.xfer_depth = 0;
+   T("xfer widen updates xfer_max_hi",
+     cmd->sync.xfer_min_lo == 0x10000 && cmd->sync.xfer_max_hi == 0xa0000 &&
+        hk_sync_xfer_match(cmd, 0x98000, 0x98001, NULL) == w2);
+
+   /* Partial forget shrinks bounding box to remaining writes. */
+   hk_sync_order_xfer(cmd, w2);
+   T("xfer partial forget shrinks bounds to w3 only",
+     cmd->sync.xfer_write_count == 1 && cmd->sync.xfer_min_lo == 0x10000 &&
+        cmd->sync.xfer_max_hi == 0x18000 && cmd->sync.xfer_latest_cs == w3 &&
+        hk_sync_xfer_match(cmd, 0x20000, 0xa0000, NULL) == NULL);
+
+   /* xfer_any alongside xfer_writes: fast-reject outside bounds STILL returns
+    * xfer_any and xfer_latest_cs tracks max(xfer_writes, xfer_any). */
+   struct hk_cs *any = xfer_write(cmd, 0x500000, 0x501000, true);
+   T("xfer_any updates latest and survives fast-reject",
+     cmd->sync.xfer_any == any && cmd->sync.xfer_latest_cs == any &&
+        hk_sync_xfer_match(cmd, 0x0, 0x1000, NULL) == any &&
+        hk_sync_xfer_match(cmd, 0x14000, 0x14001, NULL) == any &&
+        hk_sync_xfer_match_all(cmd, NULL) == any);
+
+   /* Ordering latest clears bounds and xfer_latest_cs back to empty. */
+   hk_sync_order_xfer(cmd, any);
+   T("xfer full forget resets bounds to empty",
+     cmd->sync.xfer_write_count == 0 && cmd->sync.xfer_any == NULL &&
+        cmd->sync.xfer_min_lo == 0 && cmd->sync.xfer_max_hi == 0 &&
+        cmd->sync.xfer_latest_cs == NULL);
+
+   /* Merging / forgetting streams updates xfer_latest_cs and bounds:
+    * 1) forgetting a non-first stream moves its notes onto its predecessor;
+    * 2) forgetting the first stream drops all notes and resets bounds. */
+   struct hk_cs *m1 = xfer_write(cmd, 0x40000, 0x50000, false);
+   struct hk_cs *m2 = xfer_write(cmd, 0x60000, 0x70000, false);
+   T("xfer before merge", cmd->sync.xfer_latest_cs == m2 &&
+                             cmd->sync.xfer_min_lo == 0x40000 &&
+                             cmd->sync.xfer_max_hi == 0x70000);
+   hk_sync_merge(cmd, m1, m2);
+   T("xfer after merge updates latest to m1",
+     cmd->sync.xfer_latest_cs == m1 && cmd->sync.xfer_min_lo == 0x40000 &&
+        cmd->sync.xfer_max_hi == 0x70000);
+   hk_sync_forget_stream(cmd, m1);
+   T("xfer after forget moves latest to predecessor",
+     cmd->sync.xfer_write_count == 2 && cmd->sync.xfer_latest_cs == any &&
+        cmd->sync.xfer_min_lo == 0x40000 && cmd->sync.xfer_max_hi == 0x70000);
+
+   struct hk_cmd_buffer *fresh = new_cmd();
+   struct hk_cs *f1 = xfer_write(fresh, 0x40000, 0x50000, false);
+   struct hk_cs *f2 = xfer_write(fresh, 0x60000, 0x70000, false);
+   hk_sync_merge(fresh, f1, f2);
+   hk_sync_forget_stream(fresh, f1);
+   T("xfer after forgetting first stream resets bounds",
+     fresh->sync.xfer_write_count == 0 && fresh->sync.xfer_min_lo == 0 &&
+        fresh->sync.xfer_max_hi == 0 && fresh->sync.xfer_latest_cs == NULL);
+}
+
+static void
 test_multiview_layer_preservation(void)
 {
    const void *image = (void *)0x1234;
@@ -3437,6 +3574,7 @@ main(void)
    test_precise_tile_evictions();
    test_direct_single_footprints();
    test_xfer_write_order();
+   test_xfer_bounds_and_fast_reject();
    test_draw_indirect_scope();
    test_m5_as_update_barrier();
    test_barrier_chains_without_work();
@@ -4284,6 +4422,247 @@ main(void)
         r1->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
       T("agx2 stage_overlap r2 vertex barrier blocks tiling",
         r2->sync.resolved.barrier_ta[HK_SYNC_VDM] == 2);
+   }
+   {
+      /* Per-slot sync_undo rollback restores hk_sync_queue byte-for-byte
+       * across inline ring writes with wraparound, inline-cap overflow
+       * fallback, non-monotonic retired-ring pops, and scalar mutations. */
+      struct hk_queue *uq = new_queue(true);
+      uq->sync.precise_tile_evictions = true;
+      uq->sync.direct_single_footprints = true;
+
+      /* Pre-fill all three rings so recent[] is 2 slots shy of wrapping. */
+      for (unsigned i = 0; i < HK_SYNC_RECENT_FOOTPRINTS - 2; ++i) {
+         uq->drm.timeline_value = 10 + i;
+         struct hk_cmd_buffer *c = new_cmd();
+         render_pass(c, (const void *)(uintptr_t)(0x80000 + i * 0x100), 1,
+                     (i & 3) == 0);
+         T("undo seed",
+           hk_sync_resolve_submit(uq, &c, 1, false, false, 0, NULL));
+      }
+
+      /* 1. Inline undo log across recent[] wraparound + host flush + ta_cover. */
+      struct hk_sync_queue before;
+      memcpy(&before, &uq->sync, sizeof(before));
+      T("undo detached before submit", uq->sync.undo == NULL);
+
+      hk_sync_queue_undo_begin(&uq->sync, &uq->sync_undo);
+      uq->drm.timeline_value = 400;
+      struct hk_cmd_buffer *small = new_cmd();
+      for (unsigned i = 0; i < 4; ++i)
+         render_pass(small, (const void *)(uintptr_t)(0x90000 + i * 0x100), 1,
+                     true);
+      add(small, true);
+      add(small, true);
+      const uint64_t prior_base[HK_SYNC_NUM_SQ] = {
+         uq->sync.submitted[HK_SYNC_VDM], uq->sync.submitted[HK_SYNC_CDM],
+      };
+      const uint32_t sq_count[HK_SYNC_NUM_SQ] = {4, 2};
+      T("undo small resolve",
+        hk_sync_resolve_submit(uq, &small, 1, false, false, 0, NULL));
+      hk_sync_queue_undo_end(&uq->sync);
+      uint16_t fb[HK_SYNC_NUM_SQ];
+      uint64_t fp[HK_SYNC_NUM_SQ];
+      T("undo small host flush",
+        hk_sync_host_flush_prefix(&uq->sync, HK_SYNC_GFX, prior_base, sq_count,
+                                  fb, fp));
+      uq->sync.ta_cover = 999;
+
+      T("undo detached after resolve", uq->sync.undo == NULL);
+      T("undo small stays inline",
+        !uq->sync_undo.recent_full_saved && !uq->sync_undo.vdm_att_full_saved &&
+        !uq->sync_undo.retired_full_saved && uq->sync_undo.recent_count == 4 &&
+        uq->sync_undo.vdm_att_count == 4 && uq->sync_undo.retired_count == 1);
+      T("undo small mutated queue state",
+        memcmp(&uq->sync, &before, sizeof(before)) != 0);
+
+      hk_sync_queue_undo_rollback(&uq->sync, &uq->sync_undo);
+      T("undo small rollback byte-identical",
+        memcmp(&uq->sync, &before, sizeof(before)) == 0);
+
+      /* 2. Inline-cap overflow fallback (> 32 footprints and > 64 VDM renders,
+       * wrapping recent_vdm_att[] past a full ring). */
+      memcpy(&before, &uq->sync, sizeof(before));
+      hk_sync_queue_undo_begin(&uq->sync, &uq->sync_undo);
+      uq->drm.timeline_value = 401;
+      struct hk_cmd_buffer *giant = new_cmd();
+      for (unsigned i = 0; i < HK_SYNC_RECENT_VDM_ATT + 10; ++i)
+         render_pass(giant, (const void *)(uintptr_t)(0xa0000 + i * 0x100), 1,
+                     (i & 1) == 0);
+      T("undo giant resolve",
+        hk_sync_resolve_submit(uq, &giant, 1, false, false, 0, NULL));
+      hk_sync_queue_undo_end(&uq->sync);
+
+      T("undo giant triggers full fallback for recent and vdm_att",
+        uq->sync_undo.recent_full_saved && uq->sync_undo.vdm_att_full_saved &&
+        !uq->sync_undo.retired_full_saved);
+      hk_sync_queue_undo_rollback(&uq->sync, &uq->sync_undo);
+      T("undo giant rollback byte-identical",
+        memcmp(&uq->sync, &before, sizeof(before)) == 0);
+
+      /* 3. Non-monotonic retired-ring pop + overwrite rolls back cleanly. */
+      memcpy(&before, &uq->sync, sizeof(before));
+      hk_sync_queue_undo_begin(&uq->sync, &uq->sync_undo);
+      uq->drm.timeline_value = 250;
+      struct hk_cmd_buffer *nonmono = new_cmd();
+      render_pass(nonmono, (const void *)0xb0000, 1, true);
+      T("undo nonmono resolve",
+        hk_sync_resolve_submit(uq, &nonmono, 1, false, false, 0, NULL));
+      hk_sync_queue_undo_end(&uq->sync);
+      T("undo nonmono popped retired entries",
+        uq->sync.retired_count < before.retired_count);
+
+      hk_sync_queue_undo_rollback(&uq->sync, &uq->sync_undo);
+      T("undo nonmono rollback byte-identical",
+        memcmp(&uq->sync, &before, sizeof(before)) == 0);
+   }
+   /* Differential check: single-stream exact-prior fast path (count == 1)
+    * matches the general resolver (count == 2 with a leading empty CB)
+    * bit-for-bit across compute, render (ta_split, m5_vertex_tps,
+    * dep_ta_img_prior, retired pruning, wait_floor, tail_raised_out, out),
+    * undo rollback, overflow refusal, and general-path heap_slot / legacy. */
+   {
+      struct hk_queue *qf = new_queue(true);
+      struct hk_queue *qg = new_queue(true);
+      qf->sync.precise_tile_evictions = true;
+      qf->sync.direct_single_footprints = true;
+      qf->sync.wait_floor[HK_SYNC_CDM] = 1;
+      *qg = *qf;
+
+      struct hk_cmd_buffer *empty = new_cmd();
+
+      /* 1. Compute stream with tail barrier raising COMPUTE only (tail_raised=false). */
+      struct hk_cmd_buffer *c1f = new_cmd(), *c1g = new_cmd();
+      struct hk_cs *s1f = add(c1f, true), *s1g = add(c1g, true);
+      hk_sync_barrier(c1f, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      hk_sync_barrier(c1g, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      qf->drm.timeline_value = qg->drm.timeline_value = 1;
+      struct hk_sync_resolved out1f = {0}, out1g = {0};
+      bool tr1f = true, tr1g = true;
+      struct hk_cmd_buffer *g1[] = {empty, c1g};
+      T("single-fast step 1 compute resolve",
+        hk_sync_resolve_submit_ex(qf, &c1f, 1, false, false, 0, &out1f, &tr1f) &&
+        hk_sync_resolve_submit_ex(qg, g1, 2, false, false, 0, &out1g, &tr1g));
+      T("single-fast step 1 exact parity",
+        tr1f == false && tr1f == tr1g &&
+        memcmp(&out1f, &out1g, sizeof(out1f)) == 0 &&
+        memcmp(&s1f->sync.resolved, &s1g->sync.resolved, sizeof(out1f)) == 0 &&
+        memcmp(&qf->sync, &qg->sync, sizeof(qf->sync)) == 0);
+
+      /* 2. Compute stream raising BOTH COMPUTE & XFER tails (tail_raised=true)
+       *    and consuming carried prior from step 1. */
+      struct hk_cmd_buffer *c2f = new_cmd(), *c2g = new_cmd();
+      struct hk_cs *s2f = add(c2f, true), *s2g = add(c2g, true);
+      hk_sync_barrier(c2f, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE | HK_SYNC_XFER);
+      hk_sync_barrier(c2g, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE | HK_SYNC_XFER);
+      qf->drm.timeline_value = qg->drm.timeline_value = 2;
+      struct hk_sync_resolved out2f = {0}, out2g = {0};
+      bool tr2f = false, tr2g = false;
+      struct hk_cmd_buffer *g2[] = {empty, c2g};
+      T("single-fast step 2 compute tail raise",
+        hk_sync_resolve_submit_ex(qf, &c2f, 1, false, false, 0, &out2f, &tr2f) &&
+        hk_sync_resolve_submit_ex(qg, g2, 2, false, false, 0, &out2g, &tr2g));
+      T("single-fast step 2 exact parity",
+        tr2f == true && tr2f == tr2g &&
+        s2f->sync.resolved.prior[HK_SYNC_CDM] == 1 &&
+        memcmp(&out2f, &out2g, sizeof(out2f)) == 0 &&
+        memcmp(&s2f->sync.resolved, &s2g->sync.resolved, sizeof(out2f)) == 0 &&
+        memcmp(&qf->sync, &qg->sync, sizeof(qf->sync)) == 0);
+
+      /* 3. Render pass (non-preserving) with fragment-only end-of-render tail
+       *    and att_bloom recording, plus completed=1 retiring step 1 priors. */
+      const void *img_r = (const void *)0xbeef0100;
+      struct hk_cmd_buffer *r1f = new_cmd(), *r1g = new_cmd();
+      struct hk_cs *rs1f = render_pass(r1f, img_r, 1, false);
+      struct hk_cs *rs1g = render_pass(r1g, img_r, 1, false);
+      rs1f->sync.att_bloom = rs1g->sync.att_bloom = 0x55aaULL;
+      hk_sync_barrier(r1f, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+      hk_sync_barrier(r1g, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+      qf->drm.timeline_value = qg->drm.timeline_value = 3;
+      struct hk_sync_resolved out3f = {0}, out3g = {0};
+      bool tr3f = true, tr3g = true;
+      struct hk_cmd_buffer *g3[] = {empty, r1g};
+      T("single-fast step 3 render pass",
+        hk_sync_resolve_submit_ex(qf, &r1f, 1, false, false, 1, &out3f, &tr3f) &&
+        hk_sync_resolve_submit_ex(qg, g3, 2, false, false, 1, &out3g, &tr3g));
+      T("single-fast step 3 exact parity",
+        tr3f == tr3g &&
+        memcmp(&out3f, &out3g, sizeof(out3f)) == 0 &&
+        memcmp(&rs1f->sync.resolved, &rs1g->sync.resolved, sizeof(out3f)) == 0 &&
+        memcmp(&qf->sync, &qg->sync, sizeof(qf->sync)) == 0);
+
+      /* 4. Next render pass sees GFX_FRAG tail -> ta_split == true;
+       *    test both normal (ta_split=true) and m5_vertex_tps (ta_split=false). */
+      for (unsigned tps = 0; tps < 2; ++tps) {
+         struct hk_queue qf_copy = *qf, qg_copy = *qg;
+         struct hk_cmd_buffer *r2f = new_cmd(), *r2g = new_cmd();
+         struct hk_cs *rs2f = render_pass(r2f, img_r, 1, false);
+         struct hk_cs *rs2g = render_pass(r2g, img_r, 1, false);
+         rs2f->m5_vertex_tps = rs2g->m5_vertex_tps = (tps != 0);
+         if (!tps) {
+            rs2f->sync.dep_ta_img_prior = HK_SYNC_GFX_IMG;
+            rs2g->sync.dep_ta_img_prior = HK_SYNC_GFX_IMG;
+         }
+         qf_copy.drm.timeline_value = qg_copy.drm.timeline_value = 4;
+         struct hk_sync_resolved out4f = {0}, out4g = {0};
+         bool tr4f = true, tr4g = true;
+         struct hk_cmd_buffer *g4[] = {empty, r2g};
+         T("single-fast step 4 render ta_split",
+           hk_sync_resolve_submit_ex(&qf_copy, &r2f, 1, false, false, 1, &out4f, &tr4f) &&
+           hk_sync_resolve_submit_ex(&qg_copy, g4, 2, false, false, 1, &out4g, &tr4g));
+         T("single-fast step 4 exact parity",
+           rs2f->sync.resolved.ta_split == !tps &&
+           tr4f == tr4g &&
+           memcmp(&out4f, &out4g, sizeof(out4f)) == 0 &&
+           memcmp(&rs2f->sync.resolved, &rs2g->sync.resolved, sizeof(out4f)) == 0 &&
+           memcmp(&qf_copy.sync, &qg_copy.sync, sizeof(qf_copy.sync)) == 0);
+      }
+
+      /* 5. Overflow refusal on single-stream path returns false cleanly. */
+      struct hk_queue q_ovf = *qf;
+      q_ovf.sync.submitted[HK_SYNC_CDM] = UINT64_MAX;
+      struct hk_cmd_buffer *ovf_cb = new_cmd();
+      add(ovf_cb, true);
+      T("single-fast overflow refusal",
+        !hk_sync_resolve_submit_ex(&q_ovf, &ovf_cb, 1, false, false, 0, NULL, NULL));
+
+      /* 6. General-path heap_slot bitmask tracking across exact & legacy queues. */
+      for (unsigned exact = 0; exact < 2; ++exact) {
+         struct hk_queue *hq = new_queue(exact != 0);
+         struct hk_cmd_buffer *ha = new_cmd(), *hb = new_cmd();
+         struct hk_cs *hsa = add(ha, true), *hsb = add(hb, true);
+         hsa->sync.heap_slot = 2;
+         hsb->sync.heap_slot = 2;
+         struct hk_cmd_buffer *pair[] = {ha, hb};
+         hq->drm.timeline_value = 1;
+         T("heap_mask multi-CB resolve",
+           hk_sync_resolve_submit(hq, pair, 2, false, false, 0, NULL));
+         T("heap_mask orders second CB on same slot",
+           hsb->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+           (hq->sync.heap_slot_ever[HK_SYNC_CDM] & BITFIELD_BIT(1)) &&
+           (!exact || hq->sync.last_heap_slot[1][HK_SYNC_CDM] == 2));
+      }
+      /* 7. Single-stream fast path integrates cleanly with per-slot sync_undo. */
+      {
+         struct hk_sync_queue before;
+         memcpy(&before, &qf->sync, sizeof(before));
+         hk_sync_queue_undo_begin(&qf->sync, &qf->sync_undo);
+         qf->drm.timeline_value = 9;
+         struct hk_cmd_buffer *ru = new_cmd();
+         struct hk_cs *rsu = render_pass(ru, img_r, 1, false);
+         rsu->sync.att_bloom = 0x1234ULL;
+         hk_sync_barrier(ru, HK_SYNC_GFX, HK_SYNC_ALL);
+         T("single-fast undo resolve",
+           hk_sync_resolve_submit_ex(qf, &ru, 1, false, false, 1, NULL, NULL));
+         hk_sync_queue_undo_end(&qf->sync);
+         T("single-fast undo logged inline slots",
+           !qf->sync_undo.recent_full_saved && !qf->sync_undo.vdm_att_full_saved &&
+           !qf->sync_undo.retired_full_saved && qf->sync_undo.recent_count == 1 &&
+           qf->sync_undo.vdm_att_count == 1 && qf->sync_undo.retired_count == 1);
+         hk_sync_queue_undo_rollback(&qf->sync, &qf->sync_undo);
+         T("single-fast undo rollback byte-identical",
+           memcmp(&qf->sync, &before, sizeof(before)) == 0);
+      }
    }
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);

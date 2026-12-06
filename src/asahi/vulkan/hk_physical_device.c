@@ -1237,12 +1237,12 @@ hk_get_device_properties(const struct agx_device *dev,
       /* Vulkan 1.0 limits */
       .maxImageDimension1D = 16384,
       .maxImageDimension2D = 16384,
-      /* G17P and G16G use a 2048 limit for 3D base dimensions, although the
-       * shared texture descriptor fields can encode larger arrays.
+      /* AGX3 and Gen10 (G15/G16/G17/G18) texture descriptors use a 2048 limit
+       * for 3D base dimensions, although the shared texture descriptor fields
+       * can encode larger arrays.
        */
       .maxImageDimension3D =
-         (dev->chip == AGX_CHIP_G17P || dev->chip == AGX_CHIP_G16G ||
-          agx_chip_g17_m5(dev->chip)) ? 2048 : 16384,
+         hk_descriptor_generation_is_agx3(descriptor_generation) ? 2048 : 16384,
       .maxImageDimensionCube = 16384,
       .maxImageArrayLayers = 2048,
       /* Every 2D texel-buffer texture/PBE with single-texel alignment includes
@@ -1687,9 +1687,12 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxSamplerDescriptorBufferRange = HK_MAX_DESCRIPTOR_SET_SIZE,
       .maxResourceDescriptorBufferRange = HK_MAX_DESCRIPTOR_SET_SIZE,
       /* Descriptor buffers may live anywhere in the application's VA. */
-      .samplerDescriptorBufferAddressSpaceSize = dev->main_heap_size,
-      .resourceDescriptorBufferAddressSpaceSize = dev->main_heap_size,
-      .descriptorBufferAddressSpaceSize = dev->main_heap_size,
+      .samplerDescriptorBufferAddressSpaceSize =
+         dev->main_heap_size + dev->extra_heap_size,
+      .resourceDescriptorBufferAddressSpaceSize =
+         dev->main_heap_size + dev->extra_heap_size,
+      .descriptorBufferAddressSpaceSize =
+         dev->main_heap_size + dev->extra_heap_size,
 
       /* VK_EXT_extended_dynamic_state3 */
       .dynamicPrimitiveTopologyUnrestricted = true,
@@ -3009,12 +3012,13 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
                 !pdev->vk.supported_features.shaderBFloat16CooperativeMatrix)
                continue;
             /* An 8x8 accumulator of the 16-bit input type takes half the
-             * registers of an f32 one. f16 is listed on AGX2 (simd_matrix_fmadd16)
-             * and AGX3B (f16matmad8x8): M5 (AGX3C) would widen it into an f32
-             * matmad not yet run with it. */
+             * registers of an f32 one. AGX2 uses simd_matrix_fmadd16, while
+             * AGX3B and M5 (AGX3C) use native f16matmad8x8 (with 16x16 f16
+             * accumulators on M5 widened through fGeMM16x16x16 and rounded). */
             const enum agx_isa_encoding enc = agx_chip_isa_encoding(pdev->dev.chip);
             const bool f16_accum = enc == AGX_ISA_ENCODING_AGX2 ||
-                                   enc == AGX_ISA_ENCODING_AGX3B;
+                                   enc == AGX_ISA_ENCODING_AGX3B ||
+                                   enc == AGX_ISA_ENCODING_AGX3C;
             unsigned modes = (types[i] == VK_COMPONENT_TYPE_BFLOAT16_KHR || f16_accum) ? 2 : 1;
             for (unsigned accum = 0; accum < modes; ++accum) {
                vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {

@@ -615,16 +615,28 @@ max_commands_per_submit(struct hk_device *dev)
    return dev->submit_batch_size ? MIN2(limit, dev->submit_batch_size) : limit;
 }
 
+/* With DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED, the kernel answers ENOMEM
+ * (host or memory cgroup) or ENOSPC (GPU capacity) only when it queued none
+ * of a SUBMIT and left every output syncobj untouched. Without the feature it
+ * fences the outputs with an error instead; hk_queue_point_published() tells
+ * the two apart either way. Returns the Vulkan error for such a refusal, or
+ * VK_SUCCESS for any other errno, which loses the device. EAGAIN and EINTR
+ * never get here: drmIoctl() retries them. */
+static VkResult
+hk_drm_submit_refusal(int err)
+{
+   return err == ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY
+        : err == ENOSPC ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                        : VK_SUCCESS;
+}
+
+/* With refused, a refusal (hk_drm_submit_refusal()) is returned to the caller,
+ * which checks the outputs and decides; any other failure loses the device. */
 static VkResult
 queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
-                    unsigned ring_idx)
+                    unsigned ring_idx, bool *refused)
 {
    struct agx_submit_virt virt = {.ring_idx = ring_idx};
-
-   /* Complete the cache cleans of CPU-cached descriptor writes
-    * (hk_descriptor_set_publish()) before the GPU can read them. */
-   if (hk_g17p_cached_cmd_memory(&dev->dev))
-      util_post_flush_fence();
 
    if (dev->dev.is_virtio) {
       u_rwlock_rdlock(&dev->external_bos.lock);
@@ -634,11 +646,18 @@ queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
    }
 
    int ret = dev->dev.ops.submit(&dev->dev, submit, &virt);
+   const int err = errno;
 
    if (dev->dev.is_virtio)
       u_rwlock_rdunlock(&dev->external_bos.lock);
 
+   if (ret && refused && hk_drm_submit_refusal(err) != VK_SUCCESS) {
+      *refused = true;
+      return hk_drm_submit_refusal(err);
+   }
+
    if (ret) {
+      errno = err;
       /* ASAHI_MESA_DEBUG=trace decodes every command stream before it is
        * submitted, including one the kernel rejects. */
       return vk_device_set_lost(&dev->vk,
@@ -661,7 +680,7 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
                     const uint64_t prior_base[2], bool chunk_timelines,
                     uint64_t first_chunk_point,
                     struct hk_frame_anatomy_submit *anatomy,
-                    struct hk_cmd_pending *pending)
+                    struct hk_cmd_pending *pending, bool *refused)
 {
    uint8_t *cmdbuf = (uint8_t *)(uintptr_t)submit->cmdbuf;
    uint32_t offs = 0;
@@ -817,7 +836,11 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
 
       if (chunk_timelines)
          last_attempted_point = chunk_signal->timeline_value;
-      VkResult result = queue_submit_single(dev, &submit_ioctl, ring_idx);
+      /* Only the first ioctl can be refused as a whole: later ones follow
+       * chunks the kernel took. It needs its outputs, the queue's point among
+       * them, to show whether the kernel kept its promise. */
+      VkResult result = queue_submit_single(
+         dev, &submit_ioctl, ring_idx, first && has_out_syncs ? refused : NULL);
       if (restore_slot)
          *restore_slot = saved_sync;
       if (result != VK_SUCCESS) {
@@ -1009,7 +1032,7 @@ hk_sparse_image_map_commit(struct hk_bind_builder *b)
             break;
 
          const uint64_t page_in_layer = target_page % layer_stride_page;
-         const unsigned idx =
+         const uint64_t idx =
             ail_page_to_sparse_index_el(layout, z, page_in_layer);
 
          agx_pack(map + idx, SPARSE_BLOCK, cfg) {
@@ -1142,14 +1165,14 @@ hk_sparse_image_opaque_bind_memory(
                    "must bind whole miptail... maybe...");
 
             const struct ail_layout *layout = &plane->layout;
-            unsigned tail_offset_B =
+            uint64_t tail_offset_B =
                layout->level_offsets_B[layout->mip_tail_first_lod];
 
             for (unsigned z = 0; z < layout->depth_px; ++z) {
                uint64_t image_offs =
-                  tail_offset_B + (z * layout->layer_stride_B);
+                  tail_offset_B + ((uint64_t)z * layout->layer_stride_B);
                uint64_t mem_offs = bind->pBinds[i].memoryOffset +
-                                   (z * layout->mip_tail_stride);
+                                   ((uint64_t)z * layout->mip_tail_stride);
 
                hk_add_bind(&b, mem, image_offs, layout->mip_tail_stride,
                            mem_offs);
@@ -1179,7 +1202,7 @@ static void
 bind_hw_tile(struct hk_bind_builder *b, struct hk_device_memory *mem,
              struct ail_layout *layout, unsigned layer, unsigned level,
              VkOffset3D offset, VkExtent3D extent, struct ail_tile std_size_el,
-             unsigned mem_offset, unsigned x, unsigned y, unsigned z)
+             uint64_t mem_offset, unsigned x, unsigned y, unsigned z)
 {
    uint64_t bo_offset_B = hk_sparse_image_tile_offset_B(
       b->dev->dev.chip, layout, level, offset.x + x, offset.y + y,
@@ -1188,17 +1211,17 @@ bind_hw_tile(struct hk_bind_builder *b, struct hk_device_memory *mem,
    /* Consider the standard tiles in the bound memory to be in raster order, and
     * address accordingly in standard tiles.
     */
-   unsigned mem_x_stl = x / std_size_el.width_el;
-   unsigned mem_y_stl = y / std_size_el.height_el;
-   unsigned extent_w_stl = DIV_ROUND_UP(extent.width, std_size_el.width_el);
-   unsigned extent_y_stl = DIV_ROUND_UP(extent.height, std_size_el.height_el);
-   unsigned mem_offs_stl = (extent_y_stl * extent_w_stl * z) +
+   uint64_t mem_x_stl = x / std_size_el.width_el;
+   uint64_t mem_y_stl = y / std_size_el.height_el;
+   uint64_t extent_w_stl = DIV_ROUND_UP(extent.width, std_size_el.width_el);
+   uint64_t extent_y_stl = DIV_ROUND_UP(extent.height, std_size_el.height_el);
+   uint64_t mem_offs_stl = (extent_y_stl * extent_w_stl * z) +
                            (extent_w_stl * mem_y_stl) + mem_x_stl;
 
    /* There are 4 hardware tiles per standard tile, so offset
     * accordingly for each hardware tile.
     */
-   unsigned mem_offset_B = mem_offset + (mem_offs_stl * 4 * AIL_PAGESIZE);
+   uint64_t mem_offset_B = mem_offset + (mem_offs_stl * 4 * AIL_PAGESIZE);
 
    if (x % std_size_el.width_el)
       mem_offset_B += AIL_PAGESIZE;
@@ -1471,15 +1494,21 @@ hk_queue_ensure_drm(struct hk_device *dev, struct hk_queue *queue,
 static void
 hk_queue_restart_sync(struct hk_queue *queue)
 {
-   const struct hk_sync_queue old = queue->sync;
+   const bool exact_prior = queue->sync.exact_prior;
+   const bool serialize = queue->sync.serialize;
+   const bool stage_overlap = queue->sync.stage_overlap;
+   const bool precise_tile_evictions = queue->sync.precise_tile_evictions;
+   const bool direct_single_footprints = queue->sync.direct_single_footprints;
+   const bool load_hazard_frag = queue->sync.load_hazard_frag;
+
    memset(&queue->sync, 0, sizeof(queue->sync));
    queue->gpu_wait_generation++;
-   queue->sync.exact_prior = old.exact_prior;
-   queue->sync.serialize = old.serialize;
-   queue->sync.stage_overlap = old.stage_overlap;
-   queue->sync.precise_tile_evictions = old.precise_tile_evictions;
-   queue->sync.direct_single_footprints = old.direct_single_footprints;
-   queue->sync.load_hazard_frag = old.load_hazard_frag;
+   queue->sync.exact_prior = exact_prior;
+   queue->sync.serialize = serialize;
+   queue->sync.stage_overlap = stage_overlap;
+   queue->sync.precise_tile_evictions = precise_tile_evictions;
+   queue->sync.direct_single_footprints = direct_single_footprints;
+   queue->sync.load_hazard_frag = load_hazard_frag;
    /* The submission that starts it waits for all sibling work too. */
    memset(queue->sib.submitted[0], 0, sizeof(queue->sib.submitted[0]));
    queue->sib.used = false;
@@ -1957,6 +1986,18 @@ hk_host_flush_names_earlier(const uint16_t barrier[HK_SYNC_NUM_SQ],
    return false;
 }
 
+/* Whether the kernel installed a fence for point on the queue's timeline,
+ * without waiting for it to signal. Unknown counts as yes. */
+static bool
+hk_queue_point_published(struct hk_device *dev, struct hk_queue *queue,
+                         uint64_t point)
+{
+   int ret = drmSyncobjTimelineWait(dev->dev.fd, &queue->drm.syncobj, &point, 1,
+                                    0, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+                                    NULL);
+   return ret != -ETIME;
+}
+
 #define HK_QUEUE_SUBMIT_PAYLOAD_MAX_RETAIN (64u * 1024u)
 
 static inline void
@@ -2021,6 +2062,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const bool has_compute_res =
       agx_chip_g17_m5(dev->dev.chip) &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES);
+   const bool has_g18_compute_res = agx_g18_compute_resources(&dev->dev);
    const bool has_render_res =
       (dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES) != 0;
    const bool same_submit = submit == original;
@@ -2057,7 +2099,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             }
          } else {
             est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
-                                 sizeof(struct drm_asahi_cmd_compute_g18);
+                                 (has_g18_compute_res
+                                     ? sizeof(struct drm_asahi_cmd_compute_g18)
+                                     : sizeof(struct drm_asahi_cmd_compute_with_prior));
             if (native_attachments) {
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
@@ -2312,6 +2356,17 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    if (replaced)
       hk_queue_restart_sync(queue);
 
+   /* What a refused submission must undo (hk_drm_submit_refusal()): the
+    * queue's synchronization state, its timeline cursor and its sibling
+    * rotation. Only where the kernel can refuse without touching the outputs.
+    * Sparse binds are already done by now, and virtio's host answers for its
+    * own kernel. */
+   const bool may_refuse =
+      !bound && !dev->dev.is_virtio &&
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED);
+   const uint64_t undo_timeline_value = queue->drm.timeline_value;
+   const uint32_t undo_sib_next = queue->sib.next;
+
    const uint64_t prior_base[HK_SYNC_NUM_SQ] = {
       queue->sync.submitted[HK_SYNC_VDM], queue->sync.submitted[HK_SYNC_CDM],
    };
@@ -2526,6 +2581,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       wait_count > 0 &&
       !(dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS);
    bool tail_raised = false;
+   if (may_refuse)
+      hk_sync_queue_undo_begin(&queue->sync, &queue->sync_undo);
    memcpy(queue->sync.wait_floor, wait_floor, sizeof(wait_floor));
    const bool sync_ok = !resolve || hk_sync_resolve_submit_ex(queue,
                           (struct hk_cmd_buffer *const *)submit->command_buffers,
@@ -2533,6 +2590,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                           chain_first, completed,
                           need_resolved ? queue->sync_resolved.data : NULL,
                           &tail_raised);
+   if (may_refuse)
+      hk_sync_queue_undo_end(&queue->sync);
    if (!sync_ok) {
       memset(queue->sync.wait_floor, 0, sizeof(queue->sync.wait_floor));
       hk_gpu_waits_forget_signals(dev, submit->signal_count, submit->signals);
@@ -2793,26 +2852,21 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                cmd.prior_vdm = command_prior[HK_SYNC_VDM];
                cmd.prior_cdm = command_prior[HK_SYNC_CDM];
             }
-            if (dev->dev.chip == AGX_CHIP_G18G) {
-               /* G18 kernels consume the versioned resource suffix on
-                * every compute command (agx_batch.c's extended payload).
-                * The G18 kernel never advertises
+            struct drm_asahi_cmd_compute_g18 g18;
+            struct drm_asahi_cmd_header g18_header = header;
+            if (hk_drm_compute_command_g18_pack(dev->dev.params.features,
+                                                &cmd.legacy,
+                                                &cs->g18_compute_resources,
+                                                &g18, &g18_header.size)) {
+               /* Kernels advertising DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES
+                * accept the 264-byte payload carrying the versioned resource
+                * suffix. They never advertise
                 * DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS, so
-                * queue->sync.exact_prior is always false here and the
-                * legacy (non-prior) command carries everything the G18
-                * UAPI accepts (w7Q PR-10 finding 4). */
-               struct drm_asahi_cmd_compute_g18 g18 = {
-                  .base.legacy = cmd.legacy,
-                  .resources = cs->g18_compute_resources,
-               };
-               g18.base.legacy.flags |= DRM_ASAHI_COMPUTE_G18_RESOURCES;
-               if (!g18.resources.version)
-                  g18.resources.version = 1;
-               struct drm_asahi_cmd_header g18_header = header;
-               g18_header.size = sizeof(g18);
+                * queue->sync.exact_prior is always false here. Without the
+                * feature bit, fall through and send the plain compute command. */
                util_dynarray_append(payload, g18_header);
                util_dynarray_append_array(payload, uint8_t, &g18,
-                                          sizeof(g18));
+                                          g18_header.size);
                nr_cdm++;
                continue;
             }
@@ -3200,6 +3254,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                                                   submit->signals);
 
    VkResult result;
+   bool refused = false;
    if (command_count <= max_commands_per_submit(dev)) {
       if (unlikely(anatomy))
          hk_frame_anatomy_note_barriers(anatomy, payload->data, 0, payload->size);
@@ -3214,12 +3269,35 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             };
          submit_ioctl.out_sync_count++;
       }
-      result = queue_submit_single(dev, &submit_ioctl, queue->drm.virt_ring_idx);
+      result = queue_submit_single(dev, &submit_ioctl, queue->drm.virt_ring_idx,
+                                   may_refuse ? &refused : NULL);
    } else {
       result = queue_submit_looped(dev, queue, &submit_ioctl, sync_cap,
                                    command_count, queue->drm.virt_ring_idx,
                                    kq_base, chunk_timelines, first_chunk_point,
-                                   anatomy, pending);
+                                   anatomy, pending, may_refuse ? &refused : NULL);
+   }
+   if (refused) {
+      if (hk_queue_point_published(dev, queue, first_chunk_point)) {
+         /* An older kernel fenced the outputs with its error. */
+         result = vk_device_set_lost(&dev->vk,
+                                     "DRM_IOCTL_ASAHI_SUBMIT failed: %s",
+                                     vk_Result_to_str(result));
+      } else {
+         hk_sync_queue_undo_rollback(&queue->sync, &queue->sync_undo);
+         queue->drm.timeline_value = undo_timeline_value;
+         queue->sib.next = undo_sib_next;
+         for (unsigned i = 0; i < original->command_buffer_count; ++i) {
+            hk_query_forget_submit(
+               (struct hk_cmd_buffer *)original->command_buffers[i], queue,
+               first_chunk_point + point_count - 1);
+         }
+         /* Timestamps noted for it stay pending (hk_query_stamps_note_cs()):
+          * a stale entry only keeps later commands conservative about query
+          * access until its point completes. */
+         hk_cmd_pending_untried(pending);
+         *untouched = true;
+      }
    }
    if (has_signals && !forward_signals) {
       result = hk_queue_finish_submit_signals(
@@ -3248,7 +3326,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          queue->sib.packed_atomic_point = queue->drm.timeline_value;
       }
    }
-   if (forward_signals) {
+   /* After an untouched refusal the queue point does not exist: nothing to
+    * forward, and the outputs keep their payloads. */
+   if (forward_signals && !*untouched) {
       result = hk_queue_finish_submit_signals(
          dev, queue, submit, 0, result, binary_eligible,
          completion_eligible ? queue->drm.timeline_value : 0,
@@ -3330,10 +3410,8 @@ hk_pack_runs_enabled(const struct hk_device *dev)
 static uint32_t
 hk_pack_attachment_limit(const struct hk_device *dev)
 {
-   if (!agx_chip_native_or_g18g(dev->dev.chip) ||
-       !dev->dev.params.max_attachments)
-      return UINT32_MAX;
-   return dev->dev.params.max_attachments;
+   const uint32_t limit = hk_compute_attachment_limit(dev);
+   return limit ? limit : UINT32_MAX;
 }
 
 /* Streams with global atomics are packed only where no other kernel queue
@@ -5527,6 +5605,8 @@ hk_pack_shader_overlap_safe(const struct hk_shader *s)
 static bool
 hk_cdm_downgrade_strong_to_weak(struct hk_device *dev, struct hk_cs *cs)
 {
+   if (!hk_cdm_flush_recorded(dev))
+      return false;
    const struct agx3_cdm_barrier_info weak_info = {
       .chip = dev->dev.chip,
       .flags = 0,
@@ -5945,8 +6025,14 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       hk_pack_boundary(dev) == HK_PACK_BOUNDARY_VISIBLE_COMPLETION;
    const bool atomics = allow_atomics &&
       hk_pack_atomics_allowed_cached(dev, queue, done_cache);
+   const bool non_m5_hal300 =
+      !agx_chip_g17_m5(dev->dev.chip) &&
+      agx_chip_command_stream_generation(dev->dev.chip) ==
+         AGX_CS_GENERATION_HAL300;
    const struct hk_pack_limits limits = {
       .max_attachments = hk_pack_attachment_limit(dev),
+      .max_dispatches = non_m5_hal300 ? HK_G18_BATCH_LAUNCHES
+                                      : HK_PACK_MAX_DISPATCHES,
       .overhead =
          terminate_size + HK_CS_SPACE_PADDING + AGX_CDM_STREAM_LINK_LENGTH,
       .max_static_work = hk_pack_max_static_work(dev),
@@ -5996,7 +6082,8 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    }
 
    const bool pair_safe =
-      agx_chip_native_or_m5(dev->dev.chip) && compute_pair_submit_safe(submit);
+      hk_compute_pair_fusion_chip(dev->dev.chip) &&
+      compute_pair_submit_safe(submit);
    if (pair_safe) {
       for (unsigned i = 0; i < n; ++i) {
          if (members[i].cs && hk_compute_pair_stream_eligible(members[i].cs)) {
@@ -8505,7 +8592,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          if (!why && resources + bs->render_resources.size >
                         UINT16_MAX - sizeof(struct drm_asahi_render_program_v2))
             why = "render resources";
-         if (!why && (stamps & hk_render_pack_stamp_slots(bs)))
+         if (!why && !hk_render_pack_stamps_compatible(
+                        stamps, hk_render_pack_stamp_slots(bs)))
             why = "timestamp slot";
          const uint64_t target =
             why ? 0 : hk_render_pack_link_target(dev, cmds[b], bs);

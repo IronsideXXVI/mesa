@@ -258,15 +258,49 @@ test_pbe_reconciled_profiles(void)
    srgb2d.srgb = true;
    assert(agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &packed, &srgb2d));
 
-   /* Null PBE writes 24B on AGX2 (preserving tail) and 32B on AGX3. */
-   memset(&packed, 0xa5, sizeof(packed));
-   assert(agx_set_null_native_pbe(AGX_DESCRIPTOR_GENERATION_8, &packed));
-   assert(packed.opaque[6] == 0xa5a5a5a5 && packed.opaque[7] == 0xa5a5a5a5);
+   /* Null PBE writes 24B on AGX2 (preserving tail) matching upstream
+    * agx_set_null_pbe() (1D twiddled, word 0 byte 0 == 0x10), and 32B on
+    * AGX3 (2D twiddled, byte 0 == 0x12).
+    */
+   struct agx_pbe_packed expected_agx2_null_pbe;
+   agx_pack(&expected_agx2_null_pbe, PBE, cfg) {
+      cfg.width = 1;
+      cfg.height = 1;
+      cfg.levels = 1;
+      cfg.layout = AGX_LAYOUT_TWIDDLED;
+      cfg.channels = AGX_CHANNELS_R8;
+      cfg.type = AGX_TEXTURE_TYPE_UNORM;
+      cfg.swizzle_r = AGX_CHANNEL_R;
+      cfg.swizzle_g = AGX_CHANNEL_R;
+      cfg.swizzle_b = AGX_CHANNEL_R;
+      cfg.swizzle_a = AGX_CHANNEL_R;
+      cfg.buffer = AGX_SCRATCH_PAGE_ADDRESS;
+   }
+   assert(((const uint8_t *)&expected_agx2_null_pbe)[0] == 0x10);
 
-   memset(&packed, 0xa5, sizeof(packed));
-   assert(agx_set_null_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &packed));
-   assert(packed.opaque[6] == 0 && packed.opaque[7] == 0);
-   assert(agx_set_null_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &packed));
+   const enum agx_descriptor_generation agx2_gens[] = {
+      AGX_DESCRIPTOR_GENERATION_7,
+      AGX_DESCRIPTOR_GENERATION_8,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(agx2_gens); ++i) {
+      memset(&packed, 0xa5, sizeof(packed));
+      assert(agx_set_null_native_pbe(agx2_gens[i], &packed));
+      assert(memcmp(&packed, &expected_agx2_null_pbe,
+                    sizeof(expected_agx2_null_pbe)) == 0);
+      assert(((const uint8_t *)&packed)[0] == 0x10);
+      assert(packed.opaque[6] == 0xa5a5a5a5 && packed.opaque[7] == 0xa5a5a5a5);
+   }
+
+   const enum agx_descriptor_generation agx3_gens[] = {
+      AGX_DESCRIPTOR_GENERATION_9,
+      AGX_DESCRIPTOR_GENERATION_10,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(agx3_gens); ++i) {
+      memset(&packed, 0xa5, sizeof(packed));
+      assert(agx_set_null_native_pbe(agx3_gens[i], &packed));
+      assert((((const uint8_t *)&packed)[0] & 0xf) == AGX_TEXTURE_DIMENSION_2D);
+      assert(packed.opaque[6] == 0 && packed.opaque[7] == 0);
+   }
 }
 
 static void
@@ -303,15 +337,270 @@ test_samplers(void)
    assert(agx_pack_native_sampler(AGX_CHIP_G18G, &txf, &state));
    assert(!agx_pack_native_sampler(AGX_CHIP_G17P, &txf, &state));
    assert(!agx_pack_native_sampler(AGX_CHIP_G14G, &txf, &state));
+
+   /* When comparison is disabled on Gen4 and Gen9/HAL200, bits 42:39
+    * (compare_enable and compare_func) stay zero regardless of compare_func;
+    * enabling comparison writes both fields.
+    */
+   struct agx_native_sampler_state noncompare = {
+      .minimum_lod = 1.0f,
+      .maximum_lod = 14.0f,
+      .maximum_anisotropy = 4,
+      .magnify = AGX_FILTER_LINEAR,
+      .minify = AGX_FILTER_LINEAR,
+      .mip_filter = AGX_MIP_FILTER_LINEAR,
+      .compare_enable = false,
+      .compare_func = AGX_COMPARE_FUNC_ALWAYS,
+      .reduction_mode = AGX_NATIVE_SAMPLER_REDUCTION_WEIGHTED_AVERAGE,
+   };
+   const enum agx_chip gen4_hal200_chips[] = {
+      AGX_CHIP_G14G,
+      AGX_CHIP_G15S,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(gen4_hal200_chips); ++i) {
+      struct agx_native_sampler_descriptor off, on;
+      assert(agx_pack_native_sampler(gen4_hal200_chips[i], &off, &noncompare));
+      /* Bits 42:39 sit at word1[10:7]. */
+      assert(((off.opaque[1] >> 7) & 0xf) == 0);
+
+      struct agx_native_sampler_state compare_on = noncompare;
+      compare_on.compare_enable = true;
+      assert(agx_pack_native_sampler(gen4_hal200_chips[i], &on, &compare_on));
+      assert(((on.opaque[1] >> 7) & 0x7) == AGX_COMPARE_FUNC_ALWAYS);
+      assert(((on.opaque[1] >> 10) & 0x1) == 1);
+   }
+}
+
+static struct AGX_TEXTURE
+make_valid_base_texture(void)
+{
+   return (struct AGX_TEXTURE){
+      AGX_TEXTURE_header,
+      .dimension = AGX_TEXTURE_DIMENSION_2D,
+      .layout = AGX_LAYOUT_GPU,
+      .channels = AGX_CHANNELS_R8G8B8A8,
+      .type = AGX_TEXTURE_TYPE_UNORM,
+      .swizzle_r = AGX_CHANNEL_R,
+      .swizzle_g = AGX_CHANNEL_G,
+      .swizzle_b = AGX_CHANNEL_B,
+      .swizzle_a = AGX_CHANNEL_A,
+      .width = 64,
+      .height = 64,
+      .depth = 1,
+      .address = UINT64_C(0x10000080000),
+   };
+}
+
+static void
+test_texture_gen10_depth_bounds(void)
+{
+   struct agx_native_texture_descriptor out;
+   struct AGX_TEXTURE t = make_valid_base_texture();
+
+   t.depth = 0;
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+
+   t.depth = 0x10001u;
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+
+   /* Exact maximum 16-bit minus(1) depth must succeed. */
+   t.depth = 0x10000u;
+   assert(agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+}
+
+static void
+test_texture_gen10_stride_overflow(void)
+{
+   struct agx_native_texture_descriptor out;
+   struct AGX_TEXTURE t = make_valid_base_texture();
+   t.layout = AGX_LAYOUT_LINEAR;
+
+   t.stride = 0x100000u; /* (stride >> 4) == 0x10000 > 0xffff */
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+
+   /* Exact maximum 16-bit shr(4) stride must succeed. */
+   t.stride = 0xffff0u;
+   assert(agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+}
+
+static void
+test_texture_gen9_depth_zero(void)
+{
+   struct agx_native_texture_descriptor out;
+   struct AGX_TEXTURE t = make_valid_base_texture();
+
+   t.depth = 0;
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+
+   t.depth = 0x10000u;
+   assert(agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+}
+
+static void
+test_texture_stride_unaligned(void)
+{
+   struct agx_native_texture_descriptor out;
+   struct AGX_TEXTURE t = make_valid_base_texture();
+   t.layout = AGX_LAYOUT_LINEAR;
+   t.stride = 0x14u; /* low 4 bits non-zero */
+
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+
+   t.layout = AGX_LAYOUT_INTERCHANGE;
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+}
+
+static void
+test_texture_linear_depth_bounds(void)
+{
+   struct agx_native_texture_descriptor out;
+   struct AGX_TEXTURE t = make_valid_base_texture();
+   t.layout = AGX_LAYOUT_LINEAR;
+   t.stride = 0x100u;
+   t.extended = true;
+
+   t.depth_linear = 0;
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+
+   t.depth_linear = 0x801u; /* > 11-bit minus(1) max 2048 */
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+
+   t.depth_linear = 0x800u;
+   assert(agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+   assert(agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+}
+
+static void
+test_texture_linear_layer_stride_bounds(void)
+{
+   struct agx_native_texture_descriptor out;
+   struct AGX_TEXTURE t = make_valid_base_texture();
+   t.layout = AGX_LAYOUT_LINEAR;
+   t.stride = 0x100u;
+   t.extended = true;
+   t.depth_linear = 2;
+
+   /* Unaligned (low 7 bits non-zero). */
+   t.layer_stride_linear = 0x40u;
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+
+   /* Gen9 max is 27-bit shr(7) (< 0x400000000); Gen10 max is 28-bit shr(7) (< 0x800000000). */
+   t.layer_stride_linear = UINT64_C(0x400000000);
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+   assert(agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+
+   t.layer_stride_linear = UINT64_C(0x800000000);
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+
+   t.layer_stride_linear = UINT64_C(0x3ffffff80);
+   assert(agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+   t.layer_stride_linear = UINT64_C(0x7ffffff80);
+   assert(agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+}
+
+static void
+test_texture_level_bounds(void)
+{
+   struct agx_native_texture_descriptor out;
+   struct AGX_TEXTURE t = make_valid_base_texture();
+
+   t.first_level = 16;
+   t.last_level = 0;
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+
+   t.first_level = 0;
+   t.last_level = 16;
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+
+   t.first_level = 15;
+   t.last_level = 15;
+   assert(agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+   assert(agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+}
+
+static void
+test_texture_mode_compression_bounds(void)
+{
+   struct agx_native_texture_descriptor out;
+   struct AGX_TEXTURE t = make_valid_base_texture();
+
+   t.compression = 4;
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+
+   t.compression = 0;
+   t.mode = (enum agx_image_mode)4;
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+}
+
+static void
+test_texture_compressed_contract(void)
+{
+   struct agx_native_texture_descriptor out;
+   struct AGX_TEXTURE t = make_valid_base_texture();
+   t.compressed = true;
+   t.extended = false;
+   t.acceleration_buffer = UINT64_C(0x10000090000);
+
+   /* Gen10 compressed requires extended and a non-zero acceleration buffer. */
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+
+   t.extended = true;
+   t.acceleration_buffer = 0;
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+
+   /* Linear compressed would alias acceleration_buffer with depth_linear/layer_stride_linear. */
+   t.layout = AGX_LAYOUT_LINEAR;
+   t.stride = 0x100u;
+   t.acceleration_buffer = UINT64_C(0x10000090000);
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+   assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+
+   /* Valid GPU-tiled extended compressed texture with non-zero aux succeeds. */
+   t.layout = AGX_LAYOUT_GPU;
+   t.stride = 0;
+   assert(agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+   assert(agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
-   test_generation_queries();
-   test_texture_reconciled_divergences();
-   test_pbe_reconciled_profiles();
-   test_samplers();
+   const char *only = argc > 1 ? argv[1] : NULL;
+   if (!only || strcmp(only, "generation_queries") == 0)
+      test_generation_queries();
+   if (!only || strcmp(only, "texture_divergences") == 0)
+      test_texture_reconciled_divergences();
+   if (!only || strcmp(only, "pbe_profiles") == 0)
+      test_pbe_reconciled_profiles();
+   if (!only || strcmp(only, "samplers") == 0)
+      test_samplers();
+   if (!only || strcmp(only, "gen10_depth_bounds") == 0)
+      test_texture_gen10_depth_bounds();
+   if (!only || strcmp(only, "gen10_stride_overflow") == 0)
+      test_texture_gen10_stride_overflow();
+   if (!only || strcmp(only, "gen9_depth_zero") == 0)
+      test_texture_gen9_depth_zero();
+   if (!only || strcmp(only, "stride_unaligned") == 0)
+      test_texture_stride_unaligned();
+   if (!only || strcmp(only, "linear_depth_bounds") == 0)
+      test_texture_linear_depth_bounds();
+   if (!only || strcmp(only, "linear_layer_stride_bounds") == 0)
+      test_texture_linear_layer_stride_bounds();
+   if (!only || strcmp(only, "level_bounds") == 0)
+      test_texture_level_bounds();
+   if (!only || strcmp(only, "mode_compression_bounds") == 0)
+      test_texture_mode_compression_bounds();
+   if (!only || strcmp(only, "compressed_contract") == 0)
+      test_texture_compressed_contract();
    puts("asahi/lib native descriptor unification: passed");
    return 0;
 }
