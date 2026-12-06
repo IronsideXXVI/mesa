@@ -90,11 +90,17 @@ enum agx_chip_cap {
    X(G14X, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
    X(G15P, 0, __VA_ARGS__)                                                     \
    X(G15G, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
-   X(G15S, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
+   X(G15S,                                                                     \
+     AGX_CAPS_NATIVE | AGX_CAP_GEN9_2D_COMPRESSION |                           \
+        AGX_CAP_GEN9_INTERCHANGE | AGX_CAP_VARYING_OUTPUT_128,                 \
+     __VA_ARGS__)                                                              \
    X(G15C, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G15D, 0, __VA_ARGS__)                                                     \
    X(G16P, 0, __VA_ARGS__)                                                     \
-   X(G16G, AGX_CAPS_NATIVE | AGX_CAP_GEN9_INTERCHANGE, __VA_ARGS__)            \
+   X(G16G,                                                                     \
+     AGX_CAPS_NATIVE | AGX_CAP_GEN9_2D_COMPRESSION |                           \
+        AGX_CAP_GEN9_INTERCHANGE | AGX_CAP_VARYING_OUTPUT_128,                 \
+     __VA_ARGS__)                                                              \
    X(G16S, 0, __VA_ARGS__)                                                     \
    X(G16C, 0, __VA_ARGS__)                                                     \
    X(G17P, AGX_CAPS_G17P, __VA_ARGS__)                                         \
