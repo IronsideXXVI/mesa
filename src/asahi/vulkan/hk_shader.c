@@ -16770,18 +16770,20 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    /* Compile the custom-border emulation in only once the physical device has
     * a sampler that needs it (hk_CreateSampler). Until then, drop its branches
     * and keep this NIR to compile the emulating twin from. A shader whose
-    * emulation lost the shape it was built with keeps it. On AGX2, shaders
-    * whose layout permits late sampled/sampler descriptor updates keep the
-    * emulation in so already-recorded command buffers remain valid. */
+    * emulation lost the shape it was built with keeps it. Shaders whose
+    * layout permits late sampled/sampler descriptor updates (UPDATE_AFTER_BIND,
+    * UPDATE_UNUSED_WHILE_PENDING, or non-push descriptor buffers) keep the
+    * emulation in so already-recorded command buffers remain valid, without
+    * disabling lazy twins for static layouts on devices that merely enable
+    * those features. */
    void *border_nir = NULL;
    size_t border_nir_size = 0;
    bool border_emulating = false;
    const bool allow_lazy_border =
-      agx_chip_native_or_m5(dev->dev.chip) ||
-      (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2 &&
-       (twin_of ||
-        !hk_layouts_have_late_sampled_descriptors(info->set_layout_count,
-                                                  info->set_layouts)));
+      hk_lazy_border_min_lod_supported(dev->dev.chip) &&
+      (twin_of ||
+       !hk_layouts_have_late_sampled_descriptors(info->set_layout_count,
+                                                 info->set_layouts));
    if (allow_lazy_border) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
       struct util_dynarray ifs;
