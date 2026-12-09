@@ -12070,7 +12070,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     *   all 32 lanes of every subgroup are guaranteed active, and falls back to
     *   software subgroup shuffles + FMA otherwise (e.g. non-32-multiple or
     *   variable workgroup sizes).
-    * - AGX3B, M5 (AGX3C), and G18G (AGX3D) use agx_nir_lower_cmat.
+    * - AGX3B, M5 (AGX3C), and G18G (AGX3D) use agx_nir_lower_cmat. 16x16
+    *   matrices take M5's 16x16 GEMM, and four 8x8 tiles of the 8x8 matmad
+    *   elsewhere.
     */
    const enum agx_isa_encoding cmat_enc = agx_chip_isa_encoding(dev->dev.chip);
    const bool robust_cmat_ssbo = hk_cmat_robust_ssbo(
@@ -12086,14 +12088,15 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
               nir->info.workgroup_size[1] * nir->info.workgroup_size[2]) %
           32) == 0;
       if (full_subgroups)
-         NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat, true, true,
+         NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat, true, true, false,
                   robust_cmat_ssbo);
       else
          NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat_sw, robust_cmat_ssbo);
    } else if (agx_chip_cooperative_matrix_supported(dev->dev.chip)) {
       NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat,
                cmat_enc == AGX_ISA_ENCODING_AGX3B ||
-               cmat_enc == AGX_ISA_ENCODING_AGX3C, false, robust_cmat_ssbo);
+               cmat_enc == AGX_ISA_ENCODING_AGX3C, false,
+               cmat_enc == AGX_ISA_ENCODING_AGX3C, robust_cmat_ssbo);
    }
 
    /* A matrix load becomes per-element loads, and a shader that loads one
