@@ -5480,6 +5480,10 @@ agx_remat_high_pressure_chains(agx_context *ctx)
        (ctx->stage == MESA_SHADER_COMPUTE &&
         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B));
    const bool trial_extended_remat = compute_split_trial || occupancy_trial;
+   const bool m5_compute_remat =
+      ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE &&
+      !ctx->is_preamble;
    /* Allow single-pass cross-block pure-ALU splitting on AGX3B/AGX3C to
     * rematerialize dead immutable operands and split 3-SSA-src ALUs across
     * spilling bottlenecks or all-or-nothing occupancy cliffs, without opening
@@ -5513,6 +5517,8 @@ agx_remat_high_pressure_chains(agx_context *ctx)
           loop_depth && loop_end && inner_loop_lo && inner_loop_hi &&
           blk_by_idx && cb_locked && cb_split && reach && relieved_hot &&
           bfs_q) {
+         /* Sentinel: inner_loop_hi[idx] == nr_blocks means block idx is not in
+          * any loop (strictly wider than any real [lo, hi] with hi < nr_blocks). */
          for (unsigned idx = 0; idx < nr_blocks; ++idx) {
             inner_loop_lo[idx] = 0;
             inner_loop_hi[idx] = nr_blocks;
@@ -5794,7 +5800,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                          * Do not sink into an unrelated loop at shallower
                          * depth. */
                         bool allow_outer_loop_sink = false;
-                        if (extended_remat && nr_ssa_srcs <= 1 &&
+                        if (m5_compute_remat && nr_ssa_srcs <= 1 &&
                             loop_depth[bi] > 0 &&
                             inner_loop_hi[bi] < nr_blocks) {
                            unsigned hi_idx;
