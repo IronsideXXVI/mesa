@@ -10708,8 +10708,7 @@ hk_lazy_min_lod_enabled(struct hk_device *dev, const nir_shader *nir,
        !(features & HK_FEAT_IMAGE_VIEW_MIN_LOD) ||
        nir->info.internal)
       return false;
-   if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2 &&
-       hk_layouts_have_late_sampled_descriptors(set_layout_count, set_layouts))
+   if (hk_layouts_have_late_sampled_descriptors(set_layout_count, set_layouts))
       return false;
    return true;
 }

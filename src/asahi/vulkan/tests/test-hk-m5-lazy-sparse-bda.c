@@ -1111,11 +1111,10 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
 
    /* 5. Late-updated sampled descriptors (UPDATE_AFTER_BIND,
     * UPDATE_UNUSED_WHILE_PENDING, and non-push descriptor buffers) must keep
-    * both custom-border and minLod emulation compiled in on AGX2 even when
-    * device flags are 0, so already-recorded command buffers stay valid after a
-    * late descriptor update; unrelated UPDATE_AFTER_BIND storage buffers do
-    * not disable lazy deferral. */
-   if (agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2) {
+    * both custom-border and minLod emulation compiled in even when device
+    * flags are 0, so already-recorded command buffers stay valid after a late
+    * descriptor update; unrelated UPDATE_AFTER_BIND storage buffers do not
+    * disable lazy deferral. */
    p_atomic_set(&pdev->border_emulation, 0);
    p_atomic_set(&pdev->min_lod_emulation, 0);
    const struct {
@@ -1185,7 +1184,6 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
       CHECK(instrs(s) == instrs(lazy_a));
       hk_api_shader_destroy(&dev->vk, &s->vk, &dev->vk.alloc);
       free(uab_ssbo);
-   }
    }
 
    blob_finish(&both_blob);
