@@ -2251,7 +2251,10 @@ hk_m5_backend_CmdBuildAccelerationStructuresKHR(
    const bool was_sync_as_build = cmd->sync.as_build;
    cmd->sync.as_build = true;
    const bool was_as_build = cmd->state.as_build_recording;
-   cmd->state.as_build_recording = dev->m5_native_as;
+   /* Verified on G17S; keep other M5 families (G17G/G17C) serialized until
+    * verified on their hardware. */
+   cmd->state.as_build_recording =
+      dev->m5_native_as && dev->dev.chip == AGX_CHIP_G17S;
    /* Launches of separate build calls, or of a build and the application's
     * work before it, never overlap (hk_dispatch_m5_native()). */
    if (cmd->current_cs.cs) {
