@@ -9334,7 +9334,13 @@ TEST(NativeForms, Agx3bMixedFloatModifierFoldingOrder)
             has_half |= alu->src[s].size == AGX_SIZE_16;
             has_mod |= alu->src[s].abs || alu->src[s].neg;
          }
-         EXPECT_FALSE(has_half && has_mod);
+         if (op_idx == 1) {
+            /* AGX3B FADD natively encodes plain f16 + modified f32 via
+             * agx3_falu_add_mod_runtime regardless of operand order. */
+            EXPECT_TRUE(has_half && has_mod);
+         } else {
+            EXPECT_FALSE(has_half && has_mod);
+         }
          ralloc_free(mem);
       }
    }
