@@ -11779,6 +11779,9 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
    ctx->out->innermost_loop_ra_spill_ops = 0;
    ctx->out->device_loads = 0;
    ctx->out->shared_loads = 0;
+   ctx->out->sampled_cap_dense =
+      ctx->sampled_cap_applied &&
+      ctx->sampled_cap_applied_level == AGX_SAMPLED_CAP_DENSE;
    ctx->out->ra_spill_bytes =
       ctx->scratch_size_B > ctx->spill_base_B
          ? ctx->scratch_size_B - ctx->spill_base_B
@@ -23338,12 +23341,15 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       const bool agx3b_ssbo_remat =
          m5_compute && agx3b_main && !out->uses_ray_traversal &&
          out->stats.texture_operations == 0 && !agx_effective_scratch_B(out);
+      const bool m5_dense_tex_remat =
+         m5_compute && !agx3b_main && !out->uses_ray_traversal &&
+         out->sampled_cap_dense;
       unsigned remat_cap = 0;
       if (threads < max_threads &&
           (m5_compute ? (agx3b_main
                             ? (out->uses_ray_traversal ||
                                !agx_effective_scratch_B(out))
-                            : out->uses_ray_traversal)
+                            : (out->uses_ray_traversal || m5_dense_tex_remat))
                       : !agx_effective_scratch_B(out))) {
          const unsigned next = agx_max_registers_for_occupancy(threads + 1);
          /* Match agx_remat_high_pressure_chains()'s 24-half step window so
@@ -23358,11 +23364,14 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       /* Compute shaders (both traversal and non-traversal) can use
        * cross-block remat and coalesced-split accounting to reach the next
        * tier or cut spills under the original budget. Limit the pressure-first
-       * trial (which skips agx_ilp_schedule) to texture-sampling and ray
-       * traversal compute shaders: pure-memory compute kernels such as GEMVs
-       * rely on agx_ilp_schedule to hoist device_load batches across chunks. */
+       * trial (which skips agx_ilp_schedule) to AGX3B / ray-traversal compute
+       * shaders: pure-memory compute kernels such as GEMVs rely on
+       * agx_ilp_schedule to hoist device_load batches across chunks, and
+       * straight-line dense-texture AGX3C compute shaders rely on
+       * agx_ilp_schedule to overlap multi-tap texture fetches rather than
+       * serializing them to chase an extra occupancy tier. */
       const bool try_compute_pf =
-         m5_compute && remat_cap != 0 &&
+         m5_compute && remat_cap != 0 && !m5_dense_tex_remat &&
          (out->stats.texture_operations > 0 || out->uses_ray_traversal) &&
          selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
       const struct {
@@ -23447,9 +23456,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                  info.stats.carriers <= out->stats.carriers + carrier_slack &&
                  (!split_remat || info.stats.cf_drains <= out->stats.cf_drains);
          const bool ssbo_loads_ok =
-            !agx3b_ssbo_remat ||
+            (!agx3b_ssbo_remat && !(m5_dense_tex_remat && target != 0)) ||
             (info.device_loads <= out->device_loads &&
              info.shared_loads <= out->shared_loads &&
+             (!m5_dense_tex_remat ||
+              (info.stats.carriers <= out->stats.carriers &&
+               info.stats.cf_drains <= out->stats.cf_drains &&
+               info.stats.loop_cf_drains <= out->stats.loop_cf_drains)) &&
              agx_occupancy_for_register_count(info.nr_gprs).max_threads >
                 threads);
          const bool vertex_remat_ok =
