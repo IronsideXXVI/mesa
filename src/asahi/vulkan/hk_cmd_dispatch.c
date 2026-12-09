@@ -2921,10 +2921,14 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * the warp writes before it launches traversal, and the per-USC
     * traversal context every workgroup writes holds only the device's one
     * SCS layout (hk_m5_rt), so a workgroup of the next dispatch rewrites it
-    * with the same bytes. Explicit API barriers and ray-tracing pipelines
-    * still force a full CDM barrier. */
+    * with the same bytes. An acceleration-structure build orders every launch
+    * that depends on another with a pipeline barrier (which clears
+    * app_dispatch_end and keeps the preceding ordering record in place), so
+    * independent launches within one build phase run side by side as well.
+    * Explicit API barriers and ray-tracing pipelines still force a full CDM
+    * barrier. */
    const bool app_dispatch =
-      !cmd->in_meta && !internal &&
+      (!cmd->in_meta || cmd->state.as_build_recording) && !internal &&
       !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
       desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
