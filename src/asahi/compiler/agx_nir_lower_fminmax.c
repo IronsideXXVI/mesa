@@ -777,7 +777,12 @@ shader_ftz(const nir_shader *s, unsigned bits)
    return (mode & FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32) != 0;
 }
 
-/* True if s (32-bit float) cannot hold -0.0 (bit pattern 0x80000000). */
+/* True if s (32-bit float) cannot hold -0.0 (bit pattern 0x80000000).
+ *
+ * fsat is deliberately absent: NIR defines it as fmin(fmax(x, 0.0), 1.0) and
+ * does not specify which zero fmax(-0.0, 0.0) returns, so fsat(-0.0) may be
+ * -0.0.
+ */
 static bool
 scalar_cannot_be_neg_zero(nir_scalar s, unsigned depth)
 {
@@ -789,7 +794,6 @@ scalar_cannot_be_neg_zero(nir_scalar s, unsigned depth)
       return false;
    switch (nir_scalar_alu_op(s)) {
    case nir_op_fabs:
-   case nir_op_fsat:
    case nir_op_u2f32:
    case nir_op_i2f32:
    case nir_op_b2f32:
@@ -963,9 +967,14 @@ try_opt_open_coded_signed_zero_fminmax(nir_builder *b, nir_alu_instr *alu)
    if (!tie_match)
       return false;
 
+   /* The tiebreak tests raw bits, so the non-zero proof must hold for the
+    * bits the hardware writes. An fadd/fmax bounded by a subnormal constant
+    * can flush to +-0, so pass ftz = true and never count a subnormal bound
+    * as non-zero, whatever the shader's denorm mode.
+    */
    bool tie_dead =
-      scalar_is_nonzero(ma, 32, false, 0) ||
-      scalar_is_nonzero(mb, 32, false, 0) ||
+      scalar_is_nonzero(ma, 32, true, 0) ||
+      scalar_is_nonzero(mb, 32, true, 0) ||
       (is_max ? (scalar_cannot_be_neg_zero(ma, 0) &&
                  scalar_cannot_be_neg_zero(mb, 0))
               : (scalar_cannot_be_pos_zero(ma, 0) &&
@@ -1282,8 +1291,13 @@ agx_nir_opt_fmulz_abs_min(nir_shader *s)
       if (!p)
          break;
       progress = true;
-      nir_opt_constant_folding(s);
-      nir_lower_load_const_to_scalar(s);
+      /* Folding a vector ALU whose sources all became constant (for example
+       * through a folded compare) yields a vector load_const, and the backend
+       * only takes scalar ones. Rescalarize only when folding made progress,
+       * so other folds leave existing constants alone.
+       */
+      if (nir_opt_constant_folding(s))
+         nir_lower_load_const_to_scalar(s);
       nir_opt_dce(s);
    }
    return progress;
