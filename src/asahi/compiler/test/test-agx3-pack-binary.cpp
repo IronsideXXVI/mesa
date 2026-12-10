@@ -20774,7 +20774,8 @@ TEST_F(AGX3PackBinary, ComputeShadow2DArrayUsesDisjointBanksOnAGX3C)
 
 /* When a compute 2D-array shadow sample with register descriptors runs while a
  * prior result is live on slot 6, it must retire slot 6 before staging through
- * fixed slot 6 (and then reuses slot 6's freed bank). */
+ * fixed slot 6 (and keep its own result off slot 6 so a second shadow sample
+ * overlaps without retiring the first). */
 TEST_F(AGX3PackBinary, ComputeShadow2DArrayRegisterDescRetiresLiveSlot6OnAGX3C)
 {
    const auto enc = AGX_ISA_ENCODING_AGX3C;
@@ -20784,8 +20785,8 @@ TEST_F(AGX3PackBinary, ComputeShadow2DArrayRegisterDescRetiresLiveSlot6OnAGX3C)
    b->shader->stage = MESA_SHADER_COMPUTE;
    b->shader->max_reg = 127;
 
-   /* Five distinct XY pairs occupy slots 1..5 (banks 0, 4, 8, 12, 16). */
-   for (unsigned i = 0; i < 5; ++i) {
+   /* Six distinct XY pairs occupy slots 1..6 (banks 0, 4, 8, 12, 16, 20). */
+   for (unsigned i = 0; i < 6; ++i) {
       agx_index dest = agx_register(48 + 8 * i, AGX_SIZE_32);
       dest.channels_m1 = 3;
       agx_index coord = agx_register(8 + 4 * i, AGX_SIZE_32);
@@ -20798,8 +20799,10 @@ TEST_F(AGX3PackBinary, ComputeShadow2DArrayRegisterDescRetiresLiveSlot6OnAGX3C)
       I->mask = 1;
    }
 
-   /* Sample A (register descriptors, shadow 2D-array, register LOD) takes
-    * result slot 6 and allocates bank 24 (aligned to 8 above bank 16..19). */
+   /* Sample A (register descriptors, shadow 2D-array, register LOD) retires
+    * live slot 6 (freeing bank 20), takes result slot 7, and allocates bank 24
+    * (aligned to 8 above bank 16..19). Sample B takes result slot 8 and bank
+    * 32 without needing to retire Sample A. */
    const agx_index tex = agx_register(40, AGX_SIZE_64);
    const agx_index smp = agx_register(44, AGX_SIZE_64);
    for (unsigned i = 0; i < 2; ++i) {
@@ -20823,24 +20826,194 @@ TEST_F(AGX3PackBinary, ComputeShadow2DArrayRegisterDescRetiresLiveSlot6OnAGX3C)
    const auto code = pack(b);
    ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
 
-   /* Sample B (dest r104, result slot 7) must retire slot 6 (mask 0x20) before
-    * staging on slot 6, and then reuse bank 24 freed by sample A. */
+   /* Sample A (dest r96, result slot 7) must retire slot 6 (mask 0x20) before
+    * staging on slot 6. */
    uint8_t retire_s6[AGX3_ALU_MAX_LENGTH], rlen = 0;
-   ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 104, 1u << 5, retire_s6, &rlen));
+   ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 96, 1u << 5, retire_s6, &rlen));
    auto retire_pos = std::search(code.begin(), code.end(), retire_s6,
                                  retire_s6 + rlen);
    ASSERT_NE(retire_pos, code.end())
-      << "missing live slot-6 retirement before second register-desc shadow sample";
+      << "missing live slot-6 retirement before register-desc shadow sample";
 
-   uint8_t stage_b[AGX3_TEX_MAX_LENGTH], slen = 0;
+   uint8_t stage_a[AGX3_TEX_MAX_LENGTH], slen = 0;
    ASSERT_TRUE(agx3_tex_stage_array_lod_at(
-      enc, 24, 24 + 4, 34, 6, 0, false, true, false, true, stage_b, &slen));
-   auto stage_pos = std::search(code.begin(), code.end(), stage_b,
-                                stage_b + slen);
+      enc, 24, 16 + 4, 32, 6, 0, false, true, false, true, stage_a, &slen));
+   auto stage_pos = std::search(code.begin(), code.end(), stage_a,
+                                stage_a + slen);
    ASSERT_NE(stage_pos, code.end())
-      << "expected sample B to reuse freed bank 24 after retiring slot 6";
+      << "expected sample A to stage into bank 24 after retiring slot 6";
    EXPECT_LT(retire_pos, stage_pos);
-   EXPECT_EQ(b->shader->agx3_staging_halfs, 32u);
+   EXPECT_EQ(b->shader->agx3_staging_halfs, 40u);
+}
+
+/* On AGX3C (M5), any register-descriptor 2D-array, cube, or cube-array sample
+ * stages coordinates/face operands on fixed scoreboard slot 6. Verify the
+ * allocator retires a live slot-6 device_load or texture_sample before staging,
+ * emits no slot-6 wait when slot 6 is idle, and keeps the sample's own result
+ * off slot 6 when slots 1..5 are already occupied. */
+TEST_F(AGX3PackBinary, RegisterDescArrayAndCubeSamplesRetireLiveSlot6OnAGX3C)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3C;
+   const struct {
+      const char *name;
+      mesa_shader_stage stage;
+      enum agx_dim dim;
+      enum agx_lod_mode lod_mode;
+      unsigned coord_comps;
+      unsigned prior_loads;
+      bool use_device_loads;
+      uint8_t expect_mask;
+      bool check_array_stage_order;
+   } cases[] = {
+      {"frag-2d-array-devload-live", MESA_SHADER_FRAGMENT, AGX_DIM_2D_ARRAY,
+       AGX_LOD_MODE_AUTO_LOD, 3, 6, true, 1u << 5, true},
+      {"comp-2d-array-devload-live", MESA_SHADER_COMPUTE, AGX_DIM_2D_ARRAY,
+       AGX_LOD_MODE_LOD_MIN, 3, 6, true, 1u << 5, true},
+      {"frag-cube-devload-live", MESA_SHADER_FRAGMENT, AGX_DIM_CUBE,
+       AGX_LOD_MODE_AUTO_LOD, 3, 6, true, 1u << 5, false},
+      {"comp-cube-array-devload-live", MESA_SHADER_COMPUTE, AGX_DIM_CUBE_ARRAY,
+       AGX_LOD_MODE_LOD_MIN, 4, 6, true, 1u << 5, false},
+      {"frag-2d-array-tex-live", MESA_SHADER_FRAGMENT, AGX_DIM_2D_ARRAY,
+       AGX_LOD_MODE_AUTO_LOD, 3, 6, false, (1u << 5) | 3u, true},
+      {"frag-2d-array-idle", MESA_SHADER_FRAGMENT, AGX_DIM_2D_ARRAY,
+       AGX_LOD_MODE_AUTO_LOD, 3, 1, true, 0, false},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.name);
+      agx_builder *b = builder(enc);
+      key.dev.chip = AGX_CHIP_G17C;
+      key.dev.emit_agx3d = false;
+      b->shader->stage = c.stage;
+      b->shader->max_reg = 100;
+
+      /* Distinct loads occupy slots 1..prior_loads so slot 6 is live iff
+       * prior_loads == 6. Keep dest registers low so cube CEM scratch has
+       * room below half 128. */
+      for (unsigned i = 0; i < c.prior_loads; ++i) {
+         agx_index dest = agx_register(48 + 4 * i, AGX_SIZE_32);
+         if (c.use_device_loads) {
+            agx_device_load_to(b, dest, agx_uniform(0, AGX_SIZE_64),
+                               agx_immediate(4 * i), AGX_FORMAT_I32, 1, 0,
+                               false);
+         } else {
+            dest.channels_m1 = 0;
+            agx_index coord = agx_register(8 + 4 * i, AGX_SIZE_32);
+            coord.channels_m1 = 1;
+            auto *S = agx_texture_sample_to(
+               b, dest, coord, agx_immediate(0), agx_immediate(0),
+               agx_immediate(0), agx_immediate(0), agx_null(),
+               AGX_DIM_2D, c.lod_mode, 0,
+               false, false, false, AGX_GATHER_NONE, false);
+            S->mask = 1;
+         }
+      }
+
+      const agx_index tex = agx_register(40, AGX_SIZE_64);
+      const agx_index smp = agx_register(44, AGX_SIZE_64);
+      agx_index dest = agx_register(80, AGX_SIZE_32);
+      dest.channels_m1 = 3;
+      agx_index coord = agx_register(32, AGX_SIZE_32);
+      coord.channels_m1 = c.coord_comps - 1;
+      auto *I = agx_texture_sample_to(
+         b, dest, coord, agx_immediate(0), agx_immediate(0),
+         tex, smp, agx_null(), c.dim, c.lod_mode, 0,
+         false, false, false, AGX_GATHER_NONE, false);
+      I->mask = 15;
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+      if (c.expect_mask) {
+         uint8_t retire[AGX3_ALU_MAX_LENGTH], rlen = 0;
+         ASSERT_TRUE(
+            agx3_alu_band_identity_wait(enc, 80, c.expect_mask, retire, &rlen));
+         auto retire_pos =
+            std::search(code.begin(), code.end(), retire, retire + rlen);
+         ASSERT_NE(retire_pos, code.end())
+            << "missing exact wait carrier mask 0x" << std::hex
+            << (unsigned)c.expect_mask << " for " << c.name;
+         if (c.check_array_stage_order) {
+            uint8_t stage[AGX3_TEX_MAX_LENGTH], slen = 0;
+            ASSERT_TRUE(agx3_tex_stage_array_layer_at(
+               enc, 0, 32 + 4, 6, 0, true, false, stage, &slen));
+            auto stage_pos =
+               std::search(code.begin(), code.end(), stage, stage + slen);
+            ASSERT_NE(stage_pos, code.end())
+               << "missing slot-6 array staging for " << c.name;
+            EXPECT_LT(retire_pos, stage_pos);
+         }
+      } else {
+         for (unsigned m = 1; m < 256; ++m) {
+            if (!(m & (1u << 5)))
+               continue;
+            uint8_t retire[AGX3_ALU_MAX_LENGTH], rlen = 0;
+            if (!agx3_alu_band_identity_wait(enc, 80, m, retire, &rlen))
+               continue;
+            EXPECT_EQ(std::search(code.begin(), code.end(), retire,
+                                  retire + rlen),
+                      code.end())
+               << "unexpected slot-6 wait (mask 0x" << std::hex << m
+               << ") when slot 6 is idle for " << c.name;
+         }
+      }
+   }
+
+   /* With slots 1..5 occupied, a register-desc 2D-array sample must skip slot 6
+    * and allocate result slot 7 so a back-to-back bank-0 sample waits on slot 7
+    * rather than slot 6. */
+   {
+      SCOPED_TRACE("frag-2d-array-avoids-slot6");
+      agx_builder *b = builder(enc);
+      key.dev.chip = AGX_CHIP_G17C;
+      key.dev.emit_agx3d = false;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->max_reg = 100;
+
+      for (unsigned i = 0; i < 5; ++i) {
+         agx_index dest = agx_register(48 + 4 * i, AGX_SIZE_32);
+         agx_device_load_to(b, dest, agx_uniform(0, AGX_SIZE_64),
+                            agx_immediate(4 * i), AGX_FORMAT_I32, 1, 0, false);
+      }
+
+      const agx_index tex = agx_register(40, AGX_SIZE_64);
+      const agx_index smp = agx_register(44, AGX_SIZE_64);
+      for (unsigned k = 0; k < 2; ++k) {
+         agx_index dest = agx_register(80 + 8 * k, AGX_SIZE_32);
+         dest.channels_m1 = 3;
+         agx_index coord = agx_register(32, AGX_SIZE_32);
+         coord.channels_m1 = 2;
+         auto *I = agx_texture_sample_to(
+            b, dest, coord, agx_immediate(0), agx_immediate(0),
+            tex, smp, agx_null(), AGX_DIM_2D_ARRAY, AGX_LOD_MODE_AUTO_LOD, 0,
+            false, false, false, AGX_GATHER_NONE, false);
+         I->mask = 15;
+      }
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+      uint8_t wait_s7[AGX3_ALU_MAX_LENGTH], wlen = 0;
+      ASSERT_TRUE(
+         agx3_alu_band_identity_wait(enc, 88, 1u << 6, wait_s7, &wlen));
+      EXPECT_NE(std::search(code.begin(), code.end(), wait_s7, wait_s7 + wlen),
+                code.end())
+         << "expected first sample to take slot 7 instead of slot 6";
+      for (unsigned m = 1; m < 256; ++m) {
+         if (!(m & (1u << 5)))
+            continue;
+         uint8_t wait_s6[AGX3_ALU_MAX_LENGTH], s6len = 0;
+         if (!agx3_alu_band_identity_wait(enc, 88, m, wait_s6, &s6len))
+            continue;
+         EXPECT_EQ(
+            std::search(code.begin(), code.end(), wait_s6, wait_s6 + s6len),
+            code.end())
+            << "first sample unexpectedly took slot 6 (mask 0x" << std::hex << m
+            << ")";
+      }
+   }
 }
 
 /* Negative cases: register-descriptor 2D-array shadow samples with register

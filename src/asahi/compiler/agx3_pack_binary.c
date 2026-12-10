@@ -14569,6 +14569,20 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             e->join_class = AGX3_SAMPLE_JOIN_CLASS;
             e->join_limit = AGX3_SAMPLE_RESULTS_PER_SLOT;
          }
+         /* On M5 (AGX3C without emit_agx3d), register-descriptor 2D-array,
+          * cube, and cube-array samples stage coordinates/face operands on
+          * fixed scoreboard slot 6 (agx3_emit_texture_sample()). Declare slot
+          * 6 transient so the allocator retires any live slot-6 generation
+          * before staging and keeps this sample's own result off slot 6. */
+         if (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
+             I->op == AGX_OPCODE_TEXTURE_SAMPLE && !I->agx3_tex_coords_staged &&
+             (I->dim == AGX_DIM_2D_ARRAY || I->dim == AGX_DIM_CUBE ||
+              I->dim == AGX_DIM_CUBE_ARRAY) &&
+             I->nr_srcs >= 5 &&
+             (I->src[3].type == AGX_INDEX_REGISTER ||
+              I->src[4].type == AGX_INDEX_REGISTER)) {
+            e->transient_slots |= 1u << 5;
+         }
          /* A cube sample whose descriptors are uniforms or immediates groups
           * CEM's face finalizers with its own result slot (f12), and that
           * field only carries slots 1..7: on AGX3C a round-robin slot 8 made
