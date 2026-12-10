@@ -188,10 +188,19 @@ hk_m5_backend_CreateAccelerationStructureKHR(VkDevice device,
    const VkAccelerationStructureCreateInfoKHR *info,
    const VkAllocationCallbacks *alloc, VkAccelerationStructureKHR *out)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
+   VkAccelerationStructureCreateInfoKHR native_info;
+   const VkDeviceAddress replay_address =
+      dev->m5_native_as ? info->deviceAddress : 0;
+   if (replay_address) {
+      native_info = *info;
+      native_info.deviceAddress = 0;
+      info = &native_info;
+   }
    VkResult result = vk_common_CreateAccelerationStructureKHR(device, info, alloc, out);
    if (result != VK_SUCCESS)
       return result;
-   return hk_m5_backend_register_as(device, alloc, out);
+   return hk_m5_backend_register_as(device, alloc, out, replay_address);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -203,18 +212,26 @@ hk_m5_backend_CreateAccelerationStructure2KHR(
       vk_common_CreateAccelerationStructure2KHR(device, info, alloc, out);
    if (result != VK_SUCCESS)
       return result;
-   return hk_m5_backend_register_as(device, alloc, out);
+   return hk_m5_backend_register_as(device, alloc, out, 0);
 }
 
 /* Gives a new structure its ID in the native table; destroys it on failure. */
 VkResult
 hk_m5_backend_register_as(VkDevice device, const VkAllocationCallbacks *alloc,
-                          VkAccelerationStructureKHR *out)
+                          VkAccelerationStructureKHR *out,
+                          VkDeviceAddress replay_address)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
    if (!dev->m5_native_as)
       return VK_SUCCESS;
    VK_FROM_HANDLE(vk_acceleration_structure, as, *out);
+   if (replay_address &&
+       ((as->buffer && as->buffer->device_address == 0) ||
+        vk_acceleration_structure_get_va(as) != replay_address)) {
+      vk_common_DestroyAccelerationStructureKHR(device, *out, alloc);
+      *out = VK_NULL_HANDLE;
+      return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+   }
    bool inserted = false;
    simple_mtx_lock(&dev->m5_as_lock);
    unsigned index = 0;
