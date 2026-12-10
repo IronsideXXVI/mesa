@@ -1954,6 +1954,9 @@ hk_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
             ? &info->pGeometries[j] : info->ppGeometries[j];
          leaf.geom_data = vk_fill_geometry_data(info->type, states[i].leaf_node_count,
                                                 j, geom, range);
+         leaf.indirect = states[i].indirect_addr
+            ? states[i].indirect_addr + (uint64_t)j * states[i].indirect_stride
+            : 0;
          for (uint64_t first = 0; first < range->primitiveCount; first += 32)
             tasks[next++] = (struct hk_leaf_task) {
                .leaf = leaf, .first = first,
@@ -2182,11 +2185,13 @@ hk_m5_backend_GetAccelerationStructureBuildSizesKHR(
                          pSizeInfo, &dev->accel_struct_args);
 }
 
-VKAPI_ATTR void VKAPI_CALL
-hk_m5_backend_CmdBuildAccelerationStructuresKHR(
+static void
+hk_m5_cmd_build_acceleration_structures(
    VkCommandBuffer commandBuffer, uint32_t infoCount,
    const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
-   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
+   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos,
+   const VkDeviceAddress *pIndirectDeviceAddresses,
+   const uint32_t *pIndirectStrides)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -2233,12 +2238,22 @@ hk_m5_backend_CmdBuildAccelerationStructuresKHR(
    const uint32_t nonempty_count = infoCount - empty_count;
    VkAccelerationStructureBuildGeometryInfoKHR *nonempty_infos = NULL;
    const VkAccelerationStructureBuildRangeInfoKHR **nonempty_ranges = NULL;
+   VkDeviceAddress *nonempty_indirect = NULL;
+   uint32_t *nonempty_strides = NULL;
    if (empty_count && nonempty_count) {
       nonempty_infos = malloc(nonempty_count * sizeof(*nonempty_infos));
       nonempty_ranges = malloc(nonempty_count * sizeof(*nonempty_ranges));
-      if (!nonempty_infos || !nonempty_ranges) {
+      if (pIndirectDeviceAddresses) {
+         nonempty_indirect = malloc(nonempty_count * sizeof(*nonempty_indirect));
+         nonempty_strides = malloc(nonempty_count * sizeof(*nonempty_strides));
+      }
+      if (!nonempty_infos || !nonempty_ranges ||
+          (pIndirectDeviceAddresses &&
+           (!nonempty_indirect || !nonempty_strides))) {
          free(nonempty_infos);
          free(nonempty_ranges);
+         free(nonempty_indirect);
+         free(nonempty_strides);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return;
       }
@@ -2278,6 +2293,10 @@ hk_m5_backend_CmdBuildAccelerationStructuresKHR(
                                header + header_words,
                                sizeof(header) - header_words * sizeof(header[0]));
          } else if (nonempty_infos) {
+            if (nonempty_indirect) {
+               nonempty_indirect[n] = pIndirectDeviceAddresses[i];
+               nonempty_strides[n] = pIndirectStrides[i];
+            }
             nonempty_infos[n] = pInfos[i];
             nonempty_ranges[n++] = ppBuildRangeInfos[i];
          }
@@ -2285,9 +2304,12 @@ hk_m5_backend_CmdBuildAccelerationStructuresKHR(
    }
    /* Keep all remaining structures in one common build batch. */
    if (nonempty_count)
-      vk_cmd_build_acceleration_structures(commandBuffer, &dev->vk, &dev->meta,
-         nonempty_count, nonempty_infos ? nonempty_infos : pInfos,
+      vk_cmd_build_acceleration_structures_indirect(
+         commandBuffer, &dev->vk, &dev->meta, nonempty_count,
+         nonempty_infos ? nonempty_infos : pInfos,
          nonempty_ranges ? nonempty_ranges : ppBuildRangeInfos,
+         nonempty_indirect ? nonempty_indirect : pIndirectDeviceAddresses,
+         nonempty_strides ? nonempty_strides : pIndirectStrides,
          &dev->accel_struct_args);
 
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -2295,6 +2317,52 @@ hk_m5_backend_CmdBuildAccelerationStructuresKHR(
    hk_sync_note_as_build_end(cmd);
    free(nonempty_infos);
    free(nonempty_ranges);
+   free(nonempty_indirect);
+   free(nonempty_strides);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_m5_backend_CmdBuildAccelerationStructuresKHR(
+   VkCommandBuffer commandBuffer, uint32_t infoCount,
+   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
+   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
+{
+   hk_m5_cmd_build_acceleration_structures(commandBuffer, infoCount, pInfos,
+                                           ppBuildRangeInfos, NULL, NULL);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_m5_backend_CmdBuildAccelerationStructuresIndirectKHR(
+   VkCommandBuffer commandBuffer, uint32_t infoCount,
+   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
+   const VkDeviceAddress *pIndirectDeviceAddresses,
+   const uint32_t *pIndirectStrides,
+   const uint32_t *const *ppMaxPrimitiveCounts)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   uint32_t geometry_count = 0;
+   for (uint32_t i = 0; i < infoCount; ++i)
+      geometry_count += pInfos[i].geometryCount;
+   VkAccelerationStructureBuildRangeInfoKHR *ranges =
+      calloc(MAX2(geometry_count, 1), sizeof(*ranges));
+   const VkAccelerationStructureBuildRangeInfoKHR **range_ptrs =
+      malloc(MAX2(infoCount, 1) * sizeof(*range_ptrs));
+   if (!ranges || !range_ptrs) {
+      free(ranges);
+      free(range_ptrs);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   for (uint32_t i = 0, k = 0; i < infoCount; ++i) {
+      range_ptrs[i] = &ranges[k];
+      for (uint32_t g = 0; g < pInfos[i].geometryCount; ++g)
+         ranges[k++].primitiveCount = ppMaxPrimitiveCounts[i][g];
+   }
+   hk_m5_cmd_build_acceleration_structures(commandBuffer, infoCount, pInfos,
+                                           range_ptrs, pIndirectDeviceAddresses,
+                                           pIndirectStrides);
+   free(ranges);
+   free(range_ptrs);
 }
 
 VKAPI_ATTR void VKAPI_CALL
