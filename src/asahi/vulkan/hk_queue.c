@@ -101,6 +101,25 @@ queue_signal_timeline(struct hk_device *dev, struct hk_queue *queue,
    return VK_SUCCESS;
 }
 
+/* Query whether an earlier empty submission's waits on empty_wait_syncobj are
+ * still pending, clearing empty_wait_point once observed complete. */
+static bool
+hk_queue_empty_wait_pending(struct hk_device *dev, struct hk_queue *queue)
+{
+   if (!queue->drm.empty_wait_point)
+      return false;
+
+   uint64_t done = 0;
+   const bool queried =
+      queue->drm.empty_wait_syncobj &&
+      drmSyncobjQuery(dev->dev.fd, &queue->drm.empty_wait_syncobj, &done, 1) == 0;
+   if (hk_drm_empty_wait_pending(queue->drm.empty_wait_point, queried, done))
+      return true;
+
+   queue->drm.empty_wait_point = 0;
+   return false;
+}
+
 /*
  * We need to specially handle submits with no control streams. The kernel
  * can't accept empty submits, but we can end up here in Vulkan for
@@ -113,8 +132,8 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
 {
    int fd = dev->dev.fd;
 
-   /* Transfer unresolved waits into the queue timeline. */
-   const uint64_t previous_point = queue->drm.timeline_value;
+   /* Transfer unresolved waits into the dedicated empty-wait timeline so they
+    * never chain onto queue->drm.syncobj's own in-flight GPU work. */
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       struct vk_sync_wait *wait = &submit->waits[i];
       if (hk_gpu_waits_take(dev, NULL, wait->sync, wait->wait_value, NULL))
@@ -123,30 +142,55 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       assert(vk_sync_type_is_drm_syncobj(wait->sync->type));
       const struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(wait->sync);
 
+      if (queue->drm.empty_wait_value == UINT64_MAX)
+         return vk_device_set_lost(&dev->vk,
+                                   "Borealis empty-wait timeline overflow");
+
+      const uint64_t next_point = queue->drm.empty_wait_value + 1;
       int ret = drmSyncobjTransfer(
-         fd, queue->drm.syncobj, ++queue->drm.timeline_value,
+         fd, queue->drm.empty_wait_syncobj, next_point,
          syncobj->syncobj, wait->wait_value, 0);
       if (ret)
          return vk_errorf(dev, VK_ERROR_UNKNOWN,
                           "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+
+      queue->drm.empty_wait_value = next_point;
+      queue->drm.empty_wait_point = next_point;
    }
 
-   /* The waits are only in the queue timeline: no kernel job carries them,
-    * and the kernel orders this queue's later work after its earlier jobs
-    * alone. A wait's second scope includes every later submission of the
-    * queue (vkd3d-proton implements ID3D12CommandQueue::Wait as such an
-    * empty batch), so later submissions wait for this point themselves
-    * (queue_submit_recordings()). */
-   if (queue->drm.timeline_value != previous_point)
-      queue->drm.empty_wait_point = queue->drm.timeline_value;
+   /* A signal on this queue must wait for both all earlier work on
+    * queue->drm.syncobj and any still-pending waits on empty_wait_syncobj
+    * (from this or earlier empty submissions). Fold empty_wait_point into
+    * queue->drm.syncobj only when signalling (and at most once per point),
+    * keeping empty_wait_point armed so later kernel submissions still carry
+    * empty_wait_syncobj until it is observed complete. */
+   if (submit->signal_count > 0 &&
+       queue->drm.empty_wait_point > queue->drm.empty_wait_folded_point &&
+       hk_queue_empty_wait_pending(dev, queue)) {
+      if (queue->drm.timeline_value == UINT64_MAX)
+         return vk_device_set_lost(&dev->vk,
+                                   "Borealis queue timeline overflow");
+
+      const uint64_t next_point = queue->drm.timeline_value + 1;
+      int ret = drmSyncobjTransfer(
+         fd, queue->drm.syncobj, next_point,
+         queue->drm.empty_wait_syncobj, queue->drm.empty_wait_point, 0);
+      if (ret)
+         return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                          "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+
+      queue->drm.timeline_value = next_point;
+      queue->drm.empty_wait_folded_point = queue->drm.empty_wait_point;
+   }
 
    /* The signals also cover these waits, which no ordinal names: binary
     * signals get no record. Any wait transferred above is enforced by
-    * queue->drm.empty_wait_point, which every later submission on this queue
-    * carries as a kernel input sync until hk_queue_query_progress() observes
-    * it complete. Combined with the queue's current ordinals for earlier
-    * work, a timeline signal here stays ordered on this queue instead of
-    * permanently marking the timeline foreign (hk_gpu_waits.h). */
+    * queue->drm.empty_wait_point on queue->drm.empty_wait_syncobj, which
+    * every later submission on this queue carries as a kernel input sync
+    * until hk_queue_empty_wait_pending() observes it complete. Combined with
+    * the queue's current ordinals for earlier work, a timeline signal here
+    * stays ordered on this queue instead of permanently marking the timeline
+    * foreign (hk_gpu_waits.h). */
    const unsigned ordered =
       queue->sync.exact_prior && !queue->sib.used
          ? HK_GPU_WAITS_ORDERED_TIMELINE
@@ -1689,6 +1733,35 @@ hk_QueueBindSparse(VkQueue _queue, uint32_t bindInfoCount,
    return vk_common_QueueBindSparse(_queue, bindInfoCount, pBindInfo, fence);
 }
 
+static VkResult
+hk_queue_wait_timeline_point(struct hk_device *dev, struct hk_queue *queue,
+                             uint32_t handle, uint64_t point)
+{
+   /* Every point up to target is with the kernel, which signals it, with
+    * an error fence if the VM fails (hk_check_status()). The wait needs
+    * no timer to notice device loss.
+    */
+   int err;
+   do {
+      err = drmSyncobjTimelineWait(
+         dev->dev.fd, &handle, &point, 1, INT64_MAX,
+         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+   } while (err == -EINTR || (err == -1 && errno == EINTR));
+
+   if (err) {
+      const int error = err == -1 ? errno : -err;
+      /* A fault the driver can see explains the failure better. */
+      VkResult status = vk_device_check_status_after_wait(&dev->vk);
+      if (status != VK_SUCCESS)
+         return status;
+      vk_queue_set_lost(&queue->vk, "DRM timeline wait failed: %s",
+                        strerror(error));
+      return vk_device_check_status_after_wait(&dev->vk);
+   }
+
+   return VK_SUCCESS;
+}
+
 /* Wait directly on the queue's DRM timeline syncobj at its latest submitted
  * point instead of creating a temporary binary syncobj, issuing an empty
  * transfer submit, waiting on the copy, and destroying it. Threaded,
@@ -1708,6 +1781,7 @@ hk_QueueWaitIdle(VkQueue _queue)
       return vk_common_QueueWaitIdle(_queue);
 
    uint64_t target = queue->drm.timeline_value;
+   uint64_t empty_target = queue->drm.empty_wait_point;
 
    /* A parked submission that another thread flushed may have failed after
     * taking a timeline point, which then never materializes. The loss is
@@ -1718,29 +1792,22 @@ hk_QueueWaitIdle(VkQueue _queue)
       return vk_device_check_status_after_wait(&dev->vk);
 
    if (target > p_atomic_read(&queue->drm.signalled_value)) {
-      /* Every point up to target is with the kernel, which signals it, with
-       * an error fence if the VM fails (hk_check_status()). The wait needs
-       * no timer to notice device loss.
-       */
-      int err;
-      do {
-         err = drmSyncobjTimelineWait(
-            dev->dev.fd, &queue->drm.syncobj, &target, 1, INT64_MAX,
-            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
-      } while (err == -EINTR || (err == -1 && errno == EINTR));
-
-      if (err) {
-         const int error = err == -1 ? errno : -err;
-         /* A fault the driver can see explains the failure better. */
-         VkResult status = vk_device_check_status_after_wait(&dev->vk);
-         if (status != VK_SUCCESS)
-            return status;
-         vk_queue_set_lost(&queue->vk, "DRM timeline wait failed: %s",
-                           strerror(error));
-         return vk_device_check_status_after_wait(&dev->vk);
-      }
+      VkResult res =
+         hk_queue_wait_timeline_point(dev, queue, queue->drm.syncobj, target);
+      if (res != VK_SUCCESS)
+         return res;
 
       hk_queue_note_signalled(queue, target);
+   }
+
+   if (empty_target > 0 && queue->drm.empty_wait_syncobj) {
+      VkResult res = hk_queue_wait_timeline_point(
+         dev, queue, queue->drm.empty_wait_syncobj, empty_target);
+      if (res != VK_SUCCESS)
+         return res;
+
+      if (queue->drm.empty_wait_point == empty_target)
+         queue->drm.empty_wait_point = 0;
    }
 
    return vk_device_check_status_after_wait(&dev->vk);
@@ -2335,10 +2402,11 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          }
       }
    }
+   const bool empty_wait_pending = hk_queue_empty_wait_pending(dev, queue);
    const bool ts_carrier =
       uts_cs != NULL &&
       (submit->wait_count > 0 || prior_busy ||
-       queue->drm.empty_wait_point != 0 ||
+       empty_wait_pending ||
        (queue->drm.id != UINT32_MAX && (render_rq & ~queue->drm.render_rq)) ||
        queue->sync.serialize || !queue->sync.exact_prior);
    const bool prepend_cdm = flush_sstt || ts_carrier;
@@ -2416,12 +2484,12 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const unsigned kernel_signal_count =
       cumulative_signals && !kernel_cumulative ? 0 : submit->signal_count;
 
-   /* Reserve +4 slots: optional own-timeline wait, queue timeline signal,
-    * optional in-place pending binary completion signal (single-ioctl and
-    * split-submission paths), and slack for own-wait insertion. Use a stack
-    * buffer for the common <= 32-sync case to avoid VLA/alloca overhead and
-    * stack risk, and allocate any heap fallback before queue replacement or
-    * synchronization state changes so host OOM stays retryable. */
+   /* Reserve +4 slots: optional own-timeline wait, optional empty-wait
+    * timeline wait, queue timeline signal, and optional in-place pending
+    * binary completion signal (single-ioctl and split-submission paths). Use a
+    * stack buffer for the common <= 32-sync case to avoid VLA/alloca overhead
+    * and stack risk, and allocate any heap fallback before queue replacement
+    * or synchronization state changes so host OOM stays retryable. */
    const size_t sync_cap = (size_t)submit->wait_count + kernel_signal_count + 4;
    struct drm_asahi_sync syncs_stack[32];
    struct drm_asahi_sync *syncs_heap = NULL;
@@ -2519,23 +2587,16 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                                queue->drm.syncobj, replaced_point);
    }
 
-   /* Waits an earlier empty submission transferred into the queue timeline
+   /* Waits an earlier empty submission transferred into empty_wait_syncobj
     * (queue_submit_empty()) order this submission too, until they are known
     * complete: work sent to a sibling kernel queue or in a later chunk is not
     * ordered after the kernel job that first carried them. */
-   if (queue->drm.empty_wait_point) {
-      uint64_t done = 0;
-      const bool queried =
-         hk_queue_query_progress(dev, queue, queue->drm.empty_wait_point,
-                                 done_cache, &done);
-      if (hk_drm_empty_wait_pending(queue->drm.empty_wait_point, queried,
-                                    done)) {
-         hk_drm_wait_own_timeline(syncs, &wait_count, 0, &own_wait,
-                                  queue->drm.syncobj,
-                                  queue->drm.empty_wait_point);
-      } else {
-         queue->drm.empty_wait_point = 0;
-      }
+   if (empty_wait_pending) {
+      syncs[wait_count++] = (struct drm_asahi_sync){
+         .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
+         .handle = queue->drm.empty_wait_syncobj,
+         .timeline_value = queue->drm.empty_wait_point,
+      };
    }
 
    bool wait_blocks_vtx = own_wait >= 0;
@@ -10118,6 +10179,16 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          dev->dev.fd, &queue->drm.syncobj, &queue->drm.timeline_value, 1,
          INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
 
+      if (!err && queue->drm.empty_wait_point && queue->drm.empty_wait_syncobj) {
+         uint64_t empty_target = queue->drm.empty_wait_point;
+         err = drmSyncobjTimelineWait(
+            dev->dev.fd, &queue->drm.empty_wait_syncobj,
+            &empty_target, 1, INT64_MAX,
+            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+         if (!err && queue->drm.empty_wait_point == empty_target)
+            queue->drm.empty_wait_point = 0;
+      }
+
       if (err) {
          result = vk_queue_set_lost(&queue->vk, "Wait failed");
       } else {
@@ -10448,6 +10519,13 @@ hk_queue_create(struct hk_device *dev,
    queue->drm.timeline_value = initial_value;
    queue->drm.signalled_value = initial_value;
 
+   if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.empty_wait_syncobj)) {
+      mesa_loge("drmSyncobjCreate() failed %d\n", errno);
+      hk_queue_finish(dev, queue);
+      return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
+                       "DRM_IOCTL_SYNCOBJ_CREATE failed: %m");
+   }
+
    if (agx_chip_g17p_or_m5(dev->dev.chip) &&
        dev->vk.enabled_features.sparseBinding && !kick) {
       queue->g17p_sstt_flush_bo =
@@ -10535,7 +10613,10 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    hk_gpu_waits_clear_queue(dev, queue);
    hk_query_stamps_clear_queue(dev, queue);
    hk_cmd_pending_finish_queue(dev, queue);
-   drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
+   if (queue->drm.syncobj)
+      drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
+   if (queue->drm.empty_wait_syncobj)
+      drmSyncobjDestroy(dev->dev.fd, queue->drm.empty_wait_syncobj);
    if (queue->drm.id != UINT32_MAX)
       agx_destroy_command_queue(&dev->dev, queue->drm.id);
    for (unsigned i = 1; i < HK_QUEUE_SIBLINGS_MAX; ++i) {
