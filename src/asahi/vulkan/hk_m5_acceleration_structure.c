@@ -2126,6 +2126,7 @@ hk_device_finish_accel_struct_state(struct hk_device *dev)
 {
    if (!agx_chip_g17_m5(dev->dev.chip))
       return;
+   hk_host_as_device_finish(dev);
    hk_m5_rt_finish(dev);
    bool table_unmapped = true;
    unsigned page = 0;
@@ -2468,53 +2469,4 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
    libagx_agx3_as_relink(cmd, relink_grid, AGX_BARRIER_NONE,
                          hk_as_native_va(dst), info->src.deviceAddress,
                          table, count);
-}
-
-/*
- * Host-side builds and copies are unimplemented and unadvertised:
- * accelerationStructureHostCommands
- * stays false, so a conformant application never reaches them.  They fail
- * loudly rather than silently returning success on an untouched structure.
- */
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_m5_backend_BuildAccelerationStructuresKHR(
-   VkDevice _device, VkDeferredOperationKHR deferredOperation,
-   uint32_t infoCount,
-   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
-   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
-{
-   return VK_ERROR_FEATURE_NOT_PRESENT;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_m5_backend_CopyAccelerationStructureKHR(VkDevice _device,
-                                VkDeferredOperationKHR deferredOperation,
-                                const VkCopyAccelerationStructureInfoKHR *pInfo)
-{
-   return VK_ERROR_FEATURE_NOT_PRESENT;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_m5_backend_CopyMemoryToAccelerationStructureKHR(
-   VkDevice _device, VkDeferredOperationKHR deferredOperation,
-   const VkCopyMemoryToAccelerationStructureInfoKHR *pInfo)
-{
-   return VK_ERROR_FEATURE_NOT_PRESENT;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_m5_backend_CopyAccelerationStructureToMemoryKHR(
-   VkDevice _device, VkDeferredOperationKHR deferredOperation,
-   const VkCopyAccelerationStructureToMemoryInfoKHR *pInfo)
-{
-   return VK_ERROR_FEATURE_NOT_PRESENT;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_m5_backend_WriteAccelerationStructuresPropertiesKHR(
-   VkDevice _device, uint32_t accelerationStructureCount,
-   const VkAccelerationStructureKHR *pAccelerationStructures,
-   VkQueryType queryType, size_t dataSize, void *pData, size_t stride)
-{
-   return VK_ERROR_FEATURE_NOT_PRESENT;
 }
