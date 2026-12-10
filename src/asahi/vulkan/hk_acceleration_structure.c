@@ -3787,6 +3787,13 @@ hk_CmdBuildAccelerationStructuresIndirectKHR(
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
+      hk_m5_backend_CmdBuildAccelerationStructuresIndirectKHR(
+         commandBuffer, infoCount, pInfos, pIndirectDeviceAddresses,
+         pIndirectStrides, ppMaxPrimitiveCounts);
+      return;
+   }
    uint32_t geometry_count = 0;
    for (uint32_t i = 0; i < infoCount; ++i)
       geometry_count += pInfos[i].geometryCount;
