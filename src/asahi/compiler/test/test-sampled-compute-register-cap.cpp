@@ -1040,9 +1040,13 @@ TEST(SampledComputeRegisterCap, DenseTextureShaderRematTierLiftReaches832Threads
          }
          nir_pop_loop(&b, NULL);
 
+         /* Scale between adds so the 12 selects cannot be reassociated into
+          * one loop-invariant sum that LICM would hoist out of the outer
+          * loop; each select must stay live across the inner loop. */
          nir_def *outer_sum = nir_load_var(&b, acc_var);
          for (unsigned i = 0; i < 12; ++i)
-            outer_sum = nir_fadd(&b, outer_sum, sels[i]);
+            outer_sum =
+               nir_fadd(&b, nir_fmul_imm(&b, outer_sum, 1.5f), sels[i]);
          nir_store_var(&b, acc_var, outer_sum, 1);
          nir_store_var(&b, oi_var, nir_iadd_imm(&b, oi, 1), 1);
       }
