@@ -5492,6 +5492,10 @@ agx_remat_high_pressure_chains(agx_context *ctx)
        (ctx->stage == MESA_SHADER_COMPUTE &&
         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B));
    const bool trial_extended_remat = compute_split_trial || occupancy_trial;
+   const bool m5_compute_remat =
+      ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE &&
+      !ctx->is_preamble;
    /* Allow single-pass cross-block pure-ALU splitting on AGX3B/AGX3C to
     * rematerialize dead immutable operands and split 3-SSA-src ALUs across
     * spilling bottlenecks or all-or-nothing occupancy cliffs, without opening
@@ -5511,14 +5515,26 @@ agx_remat_high_pressure_chains(agx_context *ctx)
       signed *ra_peaks = calloc(nr_blocks, sizeof(*ra_peaks));
       signed *remat_peaks = calloc(nr_blocks, sizeof(*remat_peaks));
       unsigned *loop_depth = calloc(nr_blocks, sizeof(*loop_depth));
+      unsigned *loop_end = calloc(nr_blocks, sizeof(*loop_end));
+      unsigned *inner_loop_lo = malloc(nr_blocks * sizeof(*inner_loop_lo));
+      unsigned *inner_loop_hi = malloc(nr_blocks * sizeof(*inner_loop_hi));
       agx_block **blk_by_idx = calloc(nr_blocks, sizeof(*blk_by_idx));
       bool *cb_locked = calloc(orig_alloc, sizeof(*cb_locked));
       bool *cb_split = calloc(orig_alloc, sizeof(*cb_split));
       BITSET_WORD *reach = BITSET_CALLOC(nr_blocks);
+      BITSET_WORD *relieved_hot = BITSET_CALLOC(nr_blocks);
       unsigned *bfs_q = malloc(nr_blocks * sizeof(*bfs_q));
 
       if (cb_mem && ra_size16 && remat_size16 && ra_peaks && remat_peaks &&
-          loop_depth && blk_by_idx && cb_locked && cb_split && reach && bfs_q) {
+          loop_depth && loop_end && inner_loop_lo && inner_loop_hi &&
+          blk_by_idx && cb_locked && cb_split && reach && relieved_hot &&
+          bfs_q) {
+         /* Sentinel: inner_loop_hi[idx] == nr_blocks means block idx is not in
+          * any loop (strictly wider than any real [lo, hi] with hi < nr_blocks). */
+         for (unsigned idx = 0; idx < nr_blocks; ++idx) {
+            inner_loop_lo[idx] = 0;
+            inner_loop_hi[idx] = nr_blocks;
+         }
          agx_foreach_block(ctx, block) {
             if (block->index < nr_blocks)
                blk_by_idx[block->index] = block;
@@ -5528,10 +5544,23 @@ agx_remat_high_pressure_chains(agx_context *ctx)
          agx_foreach_block(ctx, block) {
             has_loop |= block->loop_header;
             agx_foreach_successor(block, succ) {
-               if (succ->loop_header && succ->index <= block->index) {
-                  for (unsigned idx = succ->index;
-                       idx <= block->index && idx < nr_blocks; ++idx)
-                     loop_depth[idx]++;
+               if (succ->loop_header && succ->index <= block->index &&
+                   succ->index < nr_blocks) {
+                  const unsigned hi = MIN2(block->index, nr_blocks - 1);
+                  if (hi + 1 > loop_end[succ->index])
+                     loop_end[succ->index] = hi + 1;
+               }
+            }
+         }
+         for (unsigned lo = 0; lo < nr_blocks; ++lo) {
+            if (!loop_end[lo])
+               continue;
+            const unsigned hi = loop_end[lo] - 1;
+            for (unsigned idx = lo; idx <= hi; ++idx) {
+               loop_depth[idx]++;
+               if (hi - lo < inner_loop_hi[idx] - inner_loop_lo[idx]) {
+                  inner_loop_lo[idx] = lo;
+                  inner_loop_hi[idx] = hi;
                }
             }
          }
@@ -5674,6 +5703,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                         continue;
 
                      memset(reach, 0, BITSET_BYTES(nr_blocks));
+                     memset(relieved_hot, 0, BITSET_BYTES(nr_blocks));
                      unsigned qh = 0, qt = 0;
                      unsigned hits_hot = 0;
 
@@ -5700,6 +5730,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                            continue;
 
                         hits_hot++;
+                        BITSET_SET(relieved_hot, H->index);
                         agx_foreach_successor(H, succ) {
                            if (succ->index < nr_blocks &&
                                !BITSET_TEST(reach, succ->index)) {
@@ -5773,7 +5804,29 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                         if (first_v_pos < 0)
                            continue;
 
-                        if (loop_depth[bi] > def_depth ||
+                        /* Allow sinking a single-root pure ALU into an outer
+                         * loop block whose innermost loop encloses a nested
+                         * hot bottleneck block the candidate relieves (e.g.
+                         * pre-loop matrix selects used in an outer loop and
+                         * carried across a high-pressure inner raymarch loop).
+                         * Do not sink into an unrelated loop at shallower
+                         * depth. */
+                        bool allow_outer_loop_sink = false;
+                        if (m5_compute_remat && nr_ssa_srcs <= 1 &&
+                            loop_depth[bi] > 0 &&
+                            inner_loop_hi[bi] < nr_blocks) {
+                           unsigned hi_idx;
+                           BITSET_FOREACH_SET(hi_idx, relieved_hot, nr_blocks) {
+                              if (loop_depth[bi] < loop_depth[hi_idx] &&
+                                  inner_loop_lo[bi] <= hi_idx &&
+                                  hi_idx <= inner_loop_hi[bi]) {
+                                 allow_outer_loop_sink = true;
+                                 break;
+                              }
+                           }
+                        }
+                        if ((loop_depth[bi] > def_depth &&
+                             !allow_outer_loop_sink) ||
                             cand.nr_use_blks >= ARRAY_SIZE(cand.use_blks) ||
                             !u_sparse_bitset_test(&U->live_in, v)) {
                            reach_ok = false;
@@ -5936,10 +5989,14 @@ agx_remat_high_pressure_chains(agx_context *ctx)
       free(ra_peaks);
       free(remat_peaks);
       free(loop_depth);
+      free(loop_end);
+      free(inner_loop_lo);
+      free(inner_loop_hi);
       free(blk_by_idx);
       free(cb_locked);
       free(cb_split);
       free(reach);
+      free(relieved_hot);
       free(bfs_q);
    }
 
