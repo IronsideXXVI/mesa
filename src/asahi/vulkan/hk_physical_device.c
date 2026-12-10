@@ -619,7 +619,7 @@ hk_get_device_features(
       .accelerationStructureIndirectBuild =
          supported_extensions->KHR_acceleration_structure,
       .accelerationStructureHostCommands =
-         hk_gen1_as_enabled(dev) &&
+         (hk_gen1_as_enabled(dev) || agx_chip_g17_m5(dev->chip)) &&
             supported_extensions->KHR_acceleration_structure,
       .descriptorBindingAccelerationStructureUpdateAfterBind =
          supported_extensions->KHR_acceleration_structure,
