@@ -1578,8 +1578,8 @@ modifier_get_score(uint64_t mod)
 
 static uint64_t
 choose_drm_format_mod(struct hk_device *dev, uint8_t plane_count,
-                      const VkImageCreateInfo *info, uint32_t modifier_count,
-                      const uint64_t *modifiers)
+                      const VkImageCreateInfo *info, bool swapchain_memory,
+                      uint32_t modifier_count, const uint64_t *modifiers)
 {
    uint64_t best_mod = UINT64_MAX;
    uint32_t best_score = 0;
@@ -1604,6 +1604,17 @@ choose_drm_format_mod(struct hk_device *dev, uint8_t plane_count,
       if (modifier_count == 1 &&
           modifiers[0] == DRM_FORMAT_MOD_APPLE_INTERCHANGE)
          return DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+   }
+
+   /* Opt-in linear swapchain preference for compositors/XWayland sessions that
+    * advertise GPU-tiled modifiers alongside LINEAR without a separate scanout
+    * tranche on chips without compressed interchange. */
+   if (swapchain_memory && !interchange && info->arrayLayers == 1 &&
+       debug_get_bool_option("HK_WSI_PREFER_LINEAR", false)) {
+      for (uint32_t i = 0; i < modifier_count; ++i) {
+         if (modifiers[i] == DRM_FORMAT_MOD_LINEAR)
+            return DRM_FORMAT_MOD_LINEAR;
+      }
    }
 
    for (uint32_t i = 0; i < modifier_count; ++i) {
@@ -1687,6 +1698,7 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
                IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
 
          modifier = choose_drm_format_mod(dev, image->plane_count, pCreateInfo,
+                                          image->swapchain_memory,
                                           mod_list_info->drmFormatModifierCount,
                                           mod_list_info->pDrmFormatModifiers);
 
