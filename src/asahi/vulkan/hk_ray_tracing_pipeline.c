@@ -1787,11 +1787,12 @@ enum hk_hit_object_field {
    HK_HOBJ_HIT_KIND,
    HK_HOBJ_BVH_BASE,
    HK_HOBJ_PRIMITIVE_ADDR,
-   HK_HOBJ_TRI_POS_0,
-   HK_HOBJ_TRI_POS_1,
-   HK_HOBJ_TRI_POS_2,
    HK_HOBJ_ATTRIBUTES,
    HK_HOBJ_FIELDS,
+   HK_HOBJ_TRI_POS_0 = HK_HOBJ_FIELDS,
+   HK_HOBJ_TRI_POS_1,
+   HK_HOBJ_TRI_POS_2,
+   HK_HOBJ_M5_FIELDS,
 };
 
 #define HK_HOBJ_EMPTY 0
@@ -1800,9 +1801,9 @@ enum hk_hit_object_field {
 #define HK_HOBJ_ATTRIBUTE_WORDS (HK_RAY_HIT_ATTRIBS_SIZE / 4)
 
 static const struct glsl_type *
-hk_hit_object_type(void)
+hk_hit_object_type(bool m5_rt)
 {
-   const struct glsl_struct_field fields[HK_HOBJ_FIELDS] = {
+   const struct glsl_struct_field fields[HK_HOBJ_M5_FIELDS] = {
       [HK_HOBJ_KIND] = {.type = glsl_uint_type(), .name = "kind"},
       [HK_HOBJ_FLAGS] = {.type = glsl_uint_type(), .name = "flags"},
       [HK_HOBJ_CULL_MASK] = {.type = glsl_uint_type(), .name = "cull_mask"},
@@ -1819,29 +1820,31 @@ hk_hit_object_type(void)
       [HK_HOBJ_HIT_KIND] = {.type = glsl_uint_type(), .name = "hit_kind"},
       [HK_HOBJ_BVH_BASE] = {.type = glsl_uint64_t_type(), .name = "bvh_base"},
       [HK_HOBJ_PRIMITIVE_ADDR] = {.type = glsl_uint64_t_type(), .name = "primitive_addr"},
+      [HK_HOBJ_ATTRIBUTES] = {.type = glsl_array_type(glsl_uint_type(), HK_HOBJ_ATTRIBUTE_WORDS, 0),
+                              .name = "attributes"},
       [HK_HOBJ_TRI_POS_0] = {.type = glsl_vector_type(GLSL_TYPE_FLOAT, 3), .name = "tri_pos0"},
       [HK_HOBJ_TRI_POS_1] = {.type = glsl_vector_type(GLSL_TYPE_FLOAT, 3), .name = "tri_pos1"},
       [HK_HOBJ_TRI_POS_2] = {.type = glsl_vector_type(GLSL_TYPE_FLOAT, 3), .name = "tri_pos2"},
-      [HK_HOBJ_ATTRIBUTES] = {.type = glsl_array_type(glsl_uint_type(), HK_HOBJ_ATTRIBUTE_WORDS, 0),
-                              .name = "attributes"},
    };
-   return glsl_struct_type(fields, HK_HOBJ_FIELDS, "hk_hit_object", false);
+   return glsl_struct_type(fields, m5_rt ? HK_HOBJ_M5_FIELDS : HK_HOBJ_FIELDS,
+                           m5_rt ? "hk_hit_object_m5" : "hk_hit_object", false);
 }
 
 static void
-hk_retype_hit_objects(nir_shader *nir)
+hk_retype_hit_objects(nir_shader *nir, bool m5_rt)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    bool any = false;
+   const struct glsl_type *hobj_type = hk_hit_object_type(m5_rt);
    nir_foreach_variable_in_shader(var, nir) {
       if (var->data.hit_object) {
-         var->type = glsl_type_wrap_in_arrays(hk_hit_object_type(), var->type);
+         var->type = glsl_type_wrap_in_arrays(hobj_type, var->type);
          any = true;
       }
    }
    nir_foreach_function_temp_variable(var, impl) {
       if (var->data.hit_object) {
-         var->type = glsl_type_wrap_in_arrays(hk_hit_object_type(), var->type);
+         var->type = glsl_type_wrap_in_arrays(hobj_type, var->type);
          any = true;
       }
    }
@@ -1891,7 +1894,8 @@ hk_hobj_attribute(nir_builder *b, nir_deref_instr *hobj, unsigned word)
 }
 
 static void
-hk_hobj_clear(nir_builder *b, nir_deref_instr *hobj, unsigned kind)
+hk_hobj_clear(nir_builder *b, const struct hk_rt_compiler *compiler,
+              nir_deref_instr *hobj, unsigned kind)
 {
    hk_hobj_store(b, hobj, HK_HOBJ_KIND, nir_imm_int(b, kind));
    hk_hobj_store(b, hobj, HK_HOBJ_CULL_MASK, nir_imm_int(b, 0xFF));
@@ -1903,8 +1907,10 @@ hk_hobj_clear(nir_builder *b, nir_deref_instr *hobj, unsigned kind)
    hk_hobj_store(b, hobj, HK_HOBJ_HIT_KIND, nir_imm_int(b, 0));
    hk_hobj_store(b, hobj, HK_HOBJ_BVH_BASE, nir_imm_int64(b, 0));
    hk_hobj_store(b, hobj, HK_HOBJ_PRIMITIVE_ADDR, nir_imm_int64(b, 0));
-   for (unsigned col = 0; col < 3; ++col)
-      hk_hobj_store(b, hobj, HK_HOBJ_TRI_POS_0 + col, nir_imm_zero(b, 3, 32));
+   if (compiler->m5_rt) {
+      for (unsigned col = 0; col < 3; ++col)
+         hk_hobj_store(b, hobj, HK_HOBJ_TRI_POS_0 + col, nir_imm_zero(b, 3, 32));
+   }
 }
 
 static void
@@ -2124,10 +2130,11 @@ hk_hit_object_execute(nir_builder *b, struct hk_rt_compiler *compiler,
 }
 
 static void
-hk_hit_object_record_miss(nir_builder *b, nir_intrinsic_instr *intr)
+hk_hit_object_record_miss(nir_builder *b, const struct hk_rt_compiler *compiler,
+                          nir_intrinsic_instr *intr)
 {
    nir_deref_instr *hobj = nir_src_as_deref(intr->src[0]);
-   hk_hobj_clear(b, hobj, HK_HOBJ_MISS);
+   hk_hobj_clear(b, compiler, hobj, HK_HOBJ_MISS);
    hk_hobj_store(b, hobj, HK_HOBJ_FLAGS, intr->src[1].ssa);
    hk_hobj_store(b, hobj, HK_HOBJ_SBT_INDEX, nir_iand_imm(b, intr->src[2].ssa, 0xFFFF));
    hk_hobj_store(b, hobj, HK_HOBJ_ORIGIN, intr->src[3].ssa);
@@ -2149,7 +2156,7 @@ hk_hit_object_record_from_query(nir_builder *b, struct hk_rt_compiler *compiler,
                                .ray_query_value = nir_ray_query_value_intersection_type);
    nir_push_if(b, nir_ine_imm(b, type, 0));
    {
-      hk_hobj_clear(b, hobj, HK_HOBJ_HIT);
+      hk_hobj_clear(b, compiler, hobj, HK_HOBJ_HIT);
       hk_hobj_store(b, hobj, HK_HOBJ_FLAGS, nir_rq_load(b, 1, 32, q, .committed = true,
          .ray_query_value = nir_ray_query_value_flags));
       hk_hobj_store(b, hobj, HK_HOBJ_SBT_INDEX, sbt_index);
@@ -2207,7 +2214,7 @@ hk_hit_object_record_from_query(nir_builder *b, struct hk_rt_compiler *compiler,
    }
    nir_push_else(b, NULL);
    {
-      hk_hobj_clear(b, hobj, HK_HOBJ_EMPTY);
+      hk_hobj_clear(b, compiler, hobj, HK_HOBJ_EMPTY);
    }
    nir_pop_if(b, NULL);
 }
@@ -3002,10 +3009,10 @@ hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
       hk_hit_object_execute(b, compiler, intr);
       break;
    case nir_intrinsic_hit_object_record_miss:
-      hk_hit_object_record_miss(b, intr);
+      hk_hit_object_record_miss(b, compiler, intr);
       break;
    case nir_intrinsic_hit_object_record_empty:
-      hk_hobj_clear(b, nir_src_as_deref(intr->src[0]), HK_HOBJ_EMPTY);
+      hk_hobj_clear(b, compiler, nir_src_as_deref(intr->src[0]), HK_HOBJ_EMPTY);
       break;
    case nir_intrinsic_hit_object_record_from_query:
       hk_hit_object_record_from_query(b, compiler, intr);
@@ -3650,7 +3657,7 @@ hk_compile_ray_tracing_stages(
                nir_address_format_64bit_global);
 
       hk_park_ray_query_vars(nir, false);
-      hk_retype_hit_objects(nir);
+      hk_retype_hit_objects(nir, dev->m5_rt.enabled);
 
       NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                hk_move_ray_tracing_intrinsic, nir_metadata_control_flow, NULL);
