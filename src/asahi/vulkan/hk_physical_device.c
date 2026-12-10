@@ -2565,13 +2565,8 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
       supported_extensions.KHR_ray_query = true;
-      supported_extensions.KHR_ray_tracing_position_fetch = true;
       supported_extensions.KHR_ray_tracing_pipeline =
          hk_m5_rt_supported(&pdev->dev);
-      supported_extensions.EXT_pipeline_library_group_handles =
-         supported_extensions.KHR_ray_tracing_pipeline;
-      supported_extensions.EXT_ray_tracing_invocation_reorder =
-         supported_extensions.KHR_ray_tracing_pipeline;
       supported_extensions.KHR_ray_tracing_maintenance1 =
          supported_extensions.KHR_ray_tracing_pipeline;
    }
