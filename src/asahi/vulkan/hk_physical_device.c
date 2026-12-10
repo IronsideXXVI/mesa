@@ -611,10 +611,10 @@ hk_get_device_features(
        * extensions above.  Host-side builds stay off: they are unimplemented
        * and a conformant application therefore never reaches them. */
       .accelerationStructure = supported_extensions->KHR_acceleration_structure,
-      /* Capture/replay and host builds exist only for the native GEN1
-       * format; the software format (M1-M4) has neither. */
+      /* Capture/replay exists for native GEN1 and M5 structures; host builds
+       * remain GEN1-only, and the software format (M1-M4) has neither. */
       .accelerationStructureCaptureReplay =
-         hk_gen1_as_enabled(dev) &&
+         (hk_gen1_as_enabled(dev) || agx_chip_g17_m5(dev->chip)) &&
             supported_extensions->KHR_acceleration_structure,
       .accelerationStructureIndirectBuild =
          !agx_chip_g17_m5(dev->chip) &&
