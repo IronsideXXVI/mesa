@@ -10691,9 +10691,10 @@ agx3_g17p_sample_store_protocol(agx_context *ctx, bool colour)
 }
 
 /* Native464's complete G18 resident-MS reload acquires class252 once before
- * its texture reads, then stores partitions0/16/32 for every sample without
- * an in-body release. Prove the unrolled equivalent, including mask values
- * across register reuse. This is separate from the fragment and G17P rules. */
+ * its texture reads, then stores partitions 0/16/32 for every sample without
+ * an in-body release. Prove the unrolled per-sample reload, all-sample clear,
+ * or mixed clear/reload equivalent, including mask values across register
+ * reuse. This is separate from the fragment and G17P rules. */
 static bool
 agx3_g18_ms_mrt_background_protocol(agx_context *ctx)
 {
@@ -10702,8 +10703,9 @@ agx3_g18_ms_mrt_background_protocol(agx_context *ctx)
        !ctx->key->g17p_mrt_bg)
       return false;
 
-   unsigned stores = 0, tile_stride = 0, targets = 0;
+   unsigned stores = 0, tile_stride = 0;
    enum agx_format tile_format = AGX_FORMAT_I8;
+   uint8_t target_cov[3] = {0};
 #define G18_BG_REQUIRE(condition) do { \
    if (!(condition)) { \
       if (agx_compiler_debug & AGX_DBG_REFUSE) \
@@ -10719,6 +10721,7 @@ agx3_g18_ms_mrt_background_protocol(agx_context *ctx)
       uint8_t coverage;
    } halves[192] = {0};
    const unsigned samples = ctx->key->fs.nr_samples;
+   const uint8_t full_cov = BITFIELD_MASK(samples);
    bool stopped = false;
 
    agx_foreach_instr_global(ctx, I) {
@@ -10745,22 +10748,15 @@ agx3_g18_ms_mrt_background_protocol(agx_context *ctx)
                         agx_is_null(I->src[2]) &&
                         agx3_tile_sample_operand(I->src[1], &sample) &&
                         sample.reg && sample.value < ARRAY_SIZE(halves));
+         G18_BG_REQUIRE((I->pixel_offset % stride) == 0);
+         const unsigned target = I->pixel_offset / stride;
          const uint8_t cov = halves[sample.value].coverage;
-         if (!targets) {
-            if (cov == BITFIELD_BIT(0)) {
-               G18_BG_REQUIRE(stores < 3 &&
-                              I->pixel_offset == stores * stride);
-            } else {
-               G18_BG_REQUIRE(stores >= 2 && stores <= 3 &&
-                              cov == BITFIELD_BIT(1) && I->pixel_offset == 0);
-               targets = stores;
-            }
-         }
-         if (targets) {
-            G18_BG_REQUIRE(stores < samples * targets &&
-                           I->pixel_offset == (stores % targets) * stride &&
-                           cov == BITFIELD_BIT(stores / targets));
-         }
+         G18_BG_REQUIRE(target < ARRAY_SIZE(target_cov) &&
+                        (cov == full_cov ||
+                         (util_is_power_of_two_nonzero(cov) &&
+                          (cov & ~full_cov) == 0)) &&
+                        (target_cov[target] & cov) == 0);
+         target_cov[target] |= cov;
          tile_stride = stride;
          tile_format = I->format;
          stores++;
@@ -10838,8 +10834,13 @@ agx3_g18_ms_mrt_background_protocol(agx_context *ctx)
          halves[reg].coverage = coverage;
       }
    }
-   G18_BG_REQUIRE(stopped && targets >= 2 && targets <= 3 &&
-                  stores == samples * targets);
+   unsigned targets = 0;
+   for (unsigned t = 0; t < ARRAY_SIZE(target_cov); ++t) {
+      G18_BG_REQUIRE(target_cov[t] == 0 || target_cov[t] == full_cov);
+      if (target_cov[t])
+         targets++;
+   }
+   G18_BG_REQUIRE(stopped && targets >= 2 && targets <= 3);
 #undef G18_BG_REQUIRE
    return true;
 }
