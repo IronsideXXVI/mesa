@@ -989,6 +989,12 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
            (I->op == AGX_OPCODE_DEVICE_STORE && s == 2)) &&
           !device_immediate_index_fits(I, def->imm))
          continue;
+      /* An AGX3 device atomic takes an immediate 32-bit element index only as
+       * its signed 16-bit byte displacement; past that it needs a register. */
+      if (I->op == AGX_OPCODE_ATOMIC && s == 2 && ctx->key &&
+          agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          ((uint64_t)def->imm << 2) > INT16_MAX)
+         continue;
       if (I->op == AGX_OPCODE_SPLIT)
          continue;
 
