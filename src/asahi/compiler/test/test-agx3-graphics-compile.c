@@ -10295,6 +10295,86 @@ test_agx3c_vbo_packed_zero_select(void)
    return true;
 }
 
+static bool
+test_g18g_texture_gather_offsets(void)
+{
+   bool ok = true;
+
+   /* 1. AGX_NIR_TEXTURE_GENERATION_G18G must keep a 2D-array runtime tg4
+    * offset as a 2x16 halfword pair (pack_32_2x16_split) for PACK_SMPIR rather
+    * than pre-packing it with the array layer into a Gen10/G17G bank-6 word. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "G18G 2D-array runtime tg4");
+      nir_def *coord = nir_load_input(&b, 3, 32, nir_imm_int(&b, 0));
+      nir_def *offset = nir_load_constant_agx(
+         &b, 2, 32, nir_imm_int64(&b, 0), nir_imm_int(&b, 0),
+         .format = PIPE_FORMAT_R32_UINT, .sign_extend = true);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_tg4;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->is_array = true;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 3;
+      tex->component = 0;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_offset, offset);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_export_agx(&b, &tex->def, .base = 0);
+
+      agx_nir_lower_texture_for_generation(
+         b.shader, 10 | AGX_NIR_TEXTURE_GENERATION_G18G);
+
+      int b2 = nir_tex_instr_src_index(tex, nir_tex_src_backend2);
+      ok &= b2 >= 0 &&
+            nir_def_instr(tex->src[b2].src.ssa)->type == nir_instr_type_alu &&
+            nir_instr_as_alu(nir_def_instr(tex->src[b2].src.ssa))->op ==
+               nir_op_pack_32_2x16_split;
+      ralloc_free(b.shader);
+   }
+
+   /* 2. agx_nir_lower_g17p_indexed_samplers(shader, g17p=false) is shared by
+    * G18G, whose Gen10 texture lowering packs constant tg4 offsets as compact
+    * (y << 4) | x (e.g. 0x78 for (-8, +7)). G18G (g17p=false) must accept it,
+    * while G17P (g17p=true) must still reject compact non-0x000f000f values. */
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      const bool g17p = pass == 1;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "G18G const tg4 offset");
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *set = nir_load_descriptor_set_agx(&b, 0);
+      nir_def *sampler_index = nir_load_global_constant(
+         &b, 1, 16, nir_iadd_imm(&b, set, 40), .align_mul = 2);
+      nir_def *image = nir_bindless_image_agx(&b, zero, .desc_set = 0);
+      nir_def *sampler = nir_bindless_sampler_agx(
+         &b, nir_imm_int(&b, 32), sampler_index, .desc_set = 0);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = nir_texop_tg4;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 0;
+      tex->component = 0;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1,
+                                        nir_imm_vec2(&b, 0.25f, 0.75f));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, image);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sampler);
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_backend2,
+                                        nir_imm_int(&b, 0x78));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_export_agx(&b, &tex->def, .base = 0);
+
+      const bool lowered = agx_nir_lower_g17p_indexed_samplers(b.shader, g17p);
+      ok &= lowered == !g17p;
+      ralloc_free(b.shader);
+   }
+
+   return ok;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -10787,6 +10867,7 @@ main(int argc, char **argv)
    RUN(test_agx3d_texture_early_lowering);
    RUN(test_g17p_buffer_image_bounds);
    RUN(test_agx3c_vbo_packed_zero_select);
+   RUN(test_g18g_texture_gather_offsets);
 #undef RUN
 
    for (unsigned e = 0; e < ARRAY_SIZE(encodings); ++e) {

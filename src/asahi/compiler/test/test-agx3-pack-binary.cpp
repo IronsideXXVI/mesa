@@ -23787,6 +23787,67 @@ TEST_F(AGX3PackBinary, G18GComputeImageWriteCapsHighCoordSampleSlot)
    EXPECT_LE(b->shader->agx3_staging_halfs, 128u);
 }
 
+/* On AGX3C (M5), a non-terminal vertex store (st_vary) emits COPY + UVSW
+ * where UVSW consumes its two staging halves asynchronously and signals
+ * stage_slot (f12) on completion. A staged image_load immediately following
+ * early st_vary #0..#2 must see halves 0..5 held in staging_banks and move
+ * its coordinate staging to bank 8..11 rather than overwriting halves 0..3
+ * while UVSW is still reading them. */
+TEST_F(AGX3PackBinary, M5VertexStoreHoldsStagingAgainstFollowingImageLoad)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   b->shader->stage = MESA_SHADER_VERTEX;
+
+   agx_index val = agx_register(0, AGX_SIZE_32);
+   agx_st_vary(b, agx_immediate(0), val);
+   agx_st_vary(b, agx_immediate(1), val);
+   agx_st_vary(b, agx_immediate(2), val);
+
+   agx_index coord = agx_register(4, AGX_SIZE_32);
+   coord.channels_m1 = 1;
+   agx_index data = agx_register(16, AGX_SIZE_32);
+   data.channels_m1 = 3;
+   agx_image_load_to(b, data, coord, agx_immediate(0),
+                     agx_immediate(0), agx_register(12, AGX_SIZE_64),
+                     agx_immediate(0), agx_null(), AGX_DIM_2D,
+                     AGX_LOD_MODE_AUTO_LOD, 15, false, false, false);
+   agx_stop(b);
+
+   struct util_dynarray bin;
+   util_dynarray_init(&bin, mem_ctx);
+   ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+   EXPECT_GT(bin.size, 0u);
+   /* st_vary #0..#2 hold staging halves 0..5; the following image_load must
+    * stage into bank 8..11 rather than clobbering halves 0..3. */
+   EXPECT_GE(b->shader->agx3_staging_halfs, 12u);
+}
+
+/* When more than 8 vertex stores wrap next_uvs_slot back to slot 1 / staging
+ * half 0 on AGX3C, the wrapped COPY must wait on slot 1 so it cannot
+ * overwrite half 0 while the earlier UVSW on slot 1 is still consuming it. */
+TEST_F(AGX3PackBinary, M5VertexStoreWrapWaitsOnPriorUvswSlot)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   b->shader->stage = MESA_SHADER_VERTEX;
+
+   agx_index val = agx_register(0, AGX_SIZE_32);
+   for (unsigned i = 0; i < 9; ++i)
+      agx_st_vary(b, agx_immediate(i), val);
+   agx_stop(b);
+
+   struct util_dynarray bin;
+   util_dynarray_init(&bin, mem_ctx);
+   ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+
+   uint8_t want_copy[AGX3_STAGE_MAX_LENGTH];
+   uint8_t want_len = 0;
+   ASSERT_TRUE(agx3_stage_copy_source(AGX_ISA_ENCODING_AGX3C, 0, 0, false, 1,
+                                      1u << 0, want_copy, &want_len));
+   const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+   EXPECT_NE(std::search(code, code + bin.size, want_copy, want_copy + want_len),
+             code + bin.size);
+}
+
 /* G18G packs immediate arithmetic right shifts through agx3_alu_asr_imm32(),
  * agx3_alu_asr_imm16_to32(), and agx3_alu_asr_imm16() on AGX3C before
  * transcoding to AGX3D. All three share GPU1's 8-slot scoreboard wait mask
