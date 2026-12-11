@@ -11981,7 +11981,8 @@ agx3_g17p_multi_eot_count(const agx_context *ctx)
              ctx->key->g17p_mrt_eot_selectors[rt] != 0x35 &&
              !(ctx->key->g17p_mrt_eot_selectors[rt] == 0x15 &&
                !ctx->key->g17p_rt0_eot_multisample) &&
-             !(ctx->key->g17p_mrt_eot_selectors[rt] == 0x55 &&
+             !((ctx->key->g17p_mrt_eot_selectors[rt] == 0x55 ||
+                ctx->key->g17p_mrt_eot_selectors[rt] == 0x95) &&
                !ctx->key->g17p_rt0_eot_multisample &&
                ctx->key->g18_native_mixed))
             return false;
@@ -13101,15 +13102,22 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             agx3_decode(&agx3c_table, program + offset, 12, AGX3_MN_imgwblk, fields);
          /* Native1130 (run 1139): 8-bit integer lanes (selector 0x55) store
           * with f29 = 0 in the 39 workloads' end-of-tile programs, which are
-          * otherwise these programs byte for byte. */
+          * otherwise these programs byte for byte. Normalized 16-bit lanes
+          * (selector 0x95) use f29 = 4, matching m5_mrt_store() and the
+          * single-target NORM16 EOT builtin. */
          const bool native_mixed_i8 = selector == 0x55 &&
                                       ctx->key->g18_native_mixed;
+         const bool native_mixed_norm16 = selector == 0x95 &&
+                                          ctx->key->g18_native_mixed;
          if (form < 0 || fields[29] != 3 || fields[30] != 1 ||
              (selector != 0x75 && selector != 0x35 && !native_mixed_i8 &&
-              selector != 0x15))
+              !native_mixed_norm16 && selector != 0x15))
             return false;
          if (selector != 0x75)
-            fields[29] = selector == 0x15 ? 1 : native_mixed_i8 ? 0 : 2;
+            fields[29] = selector == 0x15     ? 1
+                       : native_mixed_i8      ? 0
+                       : native_mixed_norm16  ? 4
+                                              : 2;
          if (ctx->key->g17p_rt0_eot_multisample)
             fields[30] = 2;
          if (!agx3_compose(&agx3c_table, form, fields, program + offset))
