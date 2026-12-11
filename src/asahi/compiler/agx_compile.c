@@ -17176,10 +17176,15 @@ agx3_order_g18_msaa_tile_ops(agx_context *ctx)
             AGX3_ORDER_REFUSE();
       }
    }
-   for (unsigned i = 0; i < partitions; ++i) {
-      if (!BITSET_TEST(offsets, tile_stride * i))
-         AGX3_ORDER_REFUSE();
+   uint16_t sorted_offsets[AGX_MAX_RTS];
+   unsigned offset_idx = 0;
+   for (unsigned off = 0; off < AGX_G17P_MAX_BYTES_PER_SAMPLE;
+        off += tile_stride) {
+      if (BITSET_TEST(offsets, off))
+         sorted_offsets[offset_idx++] = off;
    }
+   if (offset_idx != partitions)
+      AGX3_ORDER_REFUSE();
    agx_foreach_block(ctx, block) {
       agx_instr *group[AGX_MAX_RTS * 4];
       unsigned count = 0;
@@ -17202,7 +17207,7 @@ agx3_order_g18_msaa_tile_ops(agx_context *ctx)
          }
          for (unsigned i = base; i < base + partitions; ++i) {
             if (group[i]->pixel_offset !=
-                tile_stride * (partitions - 1 - (i - base)))
+                sorted_offsets[partitions - 1 - (i - base)])
                AGX3_ORDER_REFUSE();
             list_del(&group[i]->link);
             list_addtail(&group[i]->link, anchor);
