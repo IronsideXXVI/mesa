@@ -2766,6 +2766,55 @@ test_g18g_ms_mrt_rgba8_and_sparse(void)
 }
 
 static int
+test_g18g_native_mixed_norm16_eot(void)
+{
+   const struct agx_device dev = {
+      .chip = AGX_CHIP_G18G,
+      .params = {
+         .gpu_generation = 18,
+         .gpu_variant = 'G',
+      },
+   };
+
+   const enum pipe_format formats[6] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_R16G16_UNORM,
+      PIPE_FORMAT_R16G16_SNORM,
+      PIPE_FORMAT_R8G8_SNORM,
+      PIPE_FORMAT_R16G16_FLOAT,
+      PIPE_FORMAT_R8G8_UINT,
+   };
+   struct agx_tilebuffer_layout tib =
+      agx_build_tilebuffer_layout_g18_mixed(formats, 6);
+   CHECK(agx_g18g_native_mixed_epilog_mask(&tib) == BITFIELD_MASK(6));
+
+   static const uint8_t class_selector[] = {0x55, 0x15, 0x35, 0x75, 0x95};
+   struct agx_shader_key key = {
+      .dev = agx_gather_device_key(&dev),
+      .no_preamble = true,
+      .g18_native_mixed = true,
+      .g17p_mrt_eot_count = 6,
+   };
+   agx_g17p_configure_rt0_eot_key(formats[0], &key);
+   uint8_t offsets[6];
+   for (unsigned rt = 0; rt < 6; ++rt) {
+      int cls = agx_g18g_native_mixed_eot_class(formats[rt]);
+      CHECK(cls >= 0 && cls < (int)ARRAY_SIZE(class_selector));
+      key.g17p_mrt_eot_selectors[rt] = class_selector[cls];
+      offsets[rt] = tib._offset_B[rt];
+   }
+   CHECK(key.g17p_mrt_eot_selectors[1] == 0x95);
+   CHECK(key.g17p_mrt_eot_selectors[2] == 0x95);
+
+   struct agx_shader_part part = {0};
+   CHECK(compile_eot(6, formats, offsets, &key, &part));
+   CHECK(part.info.binary_size > 0 && part.info.agx3_staging_known &&
+         part.info.agx3_staging_halfs == 8 * 6);
+   free(part.binary);
+   return 0;
+}
+
+static int
 test_g18g_ms_mrt_mixed_and_octa(void)
 {
    const struct agx_device dev = {
@@ -2929,7 +2978,8 @@ main(void)
        test_g17p_packed_bg_clear_and_reload() ||
        test_g18g_rgba16f_nan_preserving_reload_and_zero_mask() ||
        test_g18g_ms_mrt_rgba8_and_sparse() ||
-       test_g18g_ms_mrt_mixed_and_octa())
+       test_g18g_ms_mrt_mixed_and_octa() ||
+       test_g18g_native_mixed_norm16_eot())
       return 1;
 
    printf("G17P mixed-format MRT: %u checks PASS\n", checks);
