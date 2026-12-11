@@ -3987,6 +3987,7 @@ agx3_register_budget(agx_context *ctx)
     * every fragment without such a read, keeps the whole file.
     */
    if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+       !ctx->key->dev.emit_agx3d &&
        ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble) {
       agx_foreach_instr_global(ctx, I) {
          if ((I->op == AGX_OPCODE_TEXTURE_LOAD ||
@@ -4139,8 +4140,12 @@ agx_ra(agx_context *ctx)
     * Register allocation and the rematerializing spiller both reserve it. */
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
       agx_foreach_instr_global(ctx, I) {
-         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
-             (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY)) {
+         if ((I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+              (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY)) ||
+             (ctx->key->dev.emit_agx3d &&
+              (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+               I->op == AGX_OPCODE_IMAGE_LOAD) &&
+              I->dim == AGX_DIM_2D_MS_ARRAY)) {
             ctx->agx3_cem_low_scratch = true;
             break;
          }

@@ -14053,10 +14053,16 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    uint16_t ms_array_scratch = 0;
    if (has_packed_array_layer) {
       /* Array staging follows both CEM finalizers, so their first axis word
-       * is dead and can hold the packed layer/LOD on M5. */
-      const unsigned base = ctx->agx3_cem_low_scratch
-                               ? cem_scratch[1]
-                               : (MAX2(observed_max_reg, ctx->max_reg) + 2) & ~1u;
+       * is dead and can hold the packed layer/LOD on M5. On G18G, MS-array
+       * loads reserve the same low scratch bank even without cube samples so
+       * both scratch words stay below half 128 without capping the file. */
+      const unsigned base =
+         ctx->agx3_cem_low_scratch
+            ? (has_cube_sample
+                  ? cem_scratch[1]
+                  : (AGX3C_CEM_LOW_SCRATCH_BASE +
+                     AGX3C_CEM_LOW_SCRATCH_AXIS1_OFF))
+            : (MAX2(observed_max_reg, ctx->max_reg) + 2) & ~1u;
       if (base > (enc == AGX_ISA_ENCODING_AGX3C ? 254 : 190) ||
           (has_g18_ms_array && base + 3 >= 128))
          AGX3_PACK_FAIL();
