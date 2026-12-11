@@ -3832,13 +3832,16 @@ agx_g18_sample_mask_word(agx_builder *b, agx_index affected, agx_index keep,
 }
 
 /* A dynamic upper byte does not make the native target byte partial.
- * Alpha-to-coverage epilogs can leave TARGET as (0xff | dynamic16).
- * Prove the scalar byte without weakening the partial-update protocol. */
+ * Alpha-to-coverage epilogs can leave TARGET as (0xff | dynamic16) or as
+ * BITFIELD_MASK(samples) after per-sample coalescing.
+ * Prove that all active samples are targeted without weakening the
+ * partial-update protocol. */
 static bool
-agx_g18_all_sample_targets(nir_src target)
+agx_g18_all_sample_targets(nir_src target, unsigned samples)
 {
+   const unsigned all = BITFIELD_MASK(samples);
    if (nir_src_is_const(target))
-      return nir_src_as_uint(target) == 0xff;
+      return (nir_src_as_uint(target) & all) == all;
 
    if (target.ssa->num_components != 1 || target.ssa->bit_size != 16)
       return false;
@@ -3851,7 +3854,7 @@ agx_g18_all_sample_targets(nir_src target)
       nir_alu_src *src = &alu->src[i];
       if (src->src.ssa->num_components == 1 && src->swizzle[0] == 0 &&
           nir_src_is_const(src->src) &&
-          (nir_src_as_uint(src->src) & 0xffu) == 0xffu)
+          (nir_src_as_uint(src->src) & all) == all)
          return true;
    }
 
@@ -4228,7 +4231,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
           (g18_samples == 2 || g18_samples == 4) &&
           !b->shader->key->fs.inside_sample_loop &&
           !no_tests &&
-          (agx_g18_all_sample_targets(instr->src[0]) ||
+          (agx_g18_all_sample_targets(instr->src[0], g18_samples) ||
            nir_intrinsic_flags(instr) == AGX_SAMPLE_MASK_FULL_OR_KILL)) {
          const bool force_early = b->shader->force_early_tests_pending;
          b->shader->force_early_tests_pending = false;
@@ -4250,18 +4253,25 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
          }
          agx_index word = agx_temp(b->shader, AGX_SIZE_32);
          agx_emit_collect_to(b, word, 2, (agx_index[]){coverage, keep});
-         if (nir_intrinsic_flags(instr) == AGX_SAMPLE_MASK_FULL_OR_KILL) {
-            agx_index target = agx_and(b, agx_src_index(&instr->src[0]),
-                                       agx_immediate(0xff));
-            agx_index tested = agx_and(b, target,
-                                       agx_src_index(&instr->src[1]));
+         if (nir_intrinsic_flags(instr) == AGX_SAMPLE_MASK_FULL_OR_KILL ||
+             !nir_src_is_const(instr->src[1])) {
+            const unsigned all = BITFIELD_MASK(g18_samples);
+            agx_index target = nir_src_is_const(instr->src[0])
+               ? agx_mov_imm(b, 16, nir_src_as_uint(instr->src[0]) & 0xffu)
+               : agx_and(b, agx_src_index(&instr->src[0]),
+                         agx_immediate(0xff));
+            agx_index live_masked = nir_src_is_const(instr->src[1])
+               ? agx_mov_imm(b, 16, nir_src_as_uint(instr->src[1]) & all)
+               : agx_and(b, agx_src_index(&instr->src[1]), agx_immediate(all));
+            agx_index tested = agx_and(b, target, live_masked);
             agx_index kill =
                agx_g18_sample_mask_word(b, target, agx_immediate(0), true);
             /* With testing disabled TARGET/LIVE are disjoint. If testing
-             * is enabled but LIVE is empty, killing all targets is also
-             * equivalent. Zero TARGET produces the native no-op word.
-             * Class1 remains balanced for either selected word, as on the
-             * existing dynamic one-sample coverage path. */
+             * is enabled but LIVE is empty across the active samples, killing
+             * all targets avoids writing depth on invisible fragments. Zero
+             * TARGET produces the native no-op word. Class1 remains balanced
+             * for either selected word, as on the existing dynamic one-sample
+             * coverage path. */
             agx_index selected = agx_temp(b->shader, AGX_SIZE_32);
             agx_icmpsel_to(b, selected, tested, agx_immediate(0), kill, word,
                            AGX_ICOND_UEQ);
@@ -23294,8 +23304,7 @@ agx_nir_split_g17p_sample_tests(nir_builder *b, nir_intrinsic_instr *intr,
       return false;
 
    unsigned all = BITFIELD_MASK(split->samples);
-   if (split->m5 && nir_src_is_const(intr->src[0]) &&
-       (nir_src_as_uint(intr->src[0]) & all) == all)
+   if (split->m5 && agx_g18_all_sample_targets(intr->src[0], split->samples))
       return false;
    nir_def *target = intr->src[0].ssa;
    nir_def *live = intr->src[1].ssa;
