@@ -583,19 +583,15 @@ agx3_tile_load(enum agx_isa_encoding enc, uint16_t dest,
       return false;
 
    /* Native454/513 ground raw32 reloads; native567 additionally grounds
-    * packed BGRA8 and RGBA16Float register-sample reloads. Their full
-    * tuples occupy four, eight or sixteen bytes according to the width.
+    * packed BGRA8 and RGBA16Float register-sample reloads. Mixed-format MSAA
+    * MRT layouts place each attachment at its lane-aligned offset.
     * The G18 long-form field is supplied by the transcode rule. */
-   bool scalar_ms = sample.g17_register && sample.reg &&
-                    enc == AGX_ISA_ENCODING_AGX3C &&
-                    width == AGX3_TILE_W32 && chan_mask == 1 &&
-                    !(tile_off % 4);
    if (sample.g17_register &&
        (enc != AGX_ISA_ENCODING_AGX3C || !sample.reg ||
         (width != AGX3_TILE_W8 && width != AGX3_TILE_W16 &&
          width != AGX3_TILE_W32) ||
-        (!scalar_ms &&
-         (chan_mask != 15 || (tile_off % (4u << width))))))
+        (chan_mask != 1 && chan_mask != 3 && chan_mask != 15) ||
+        (tile_off % (1u << width))))
       return false;
 
    /* Framebuffer-fetch channel masks in f26: mask 1 (R8), mask 3 (RG8/RG16/

@@ -17132,30 +17132,42 @@ agx3_order_g18_msaa_tile_ops(agx_context *ctx)
     * move stores within their block, after every group definition. */
    BITSET_DECLARE(offsets, AGX_G17P_MAX_BYTES_PER_SAMPLE) = {0};
    unsigned stores = 0, loads = 0;
-   unsigned tile_stride = 0;
    agx_index coverage = agx_null();
    bool common_coverage = true;
    agx_foreach_instr_global(ctx, I) {
       if (I->op != AGX_OPCODE_ST_TILE && I->op != AGX_OPCODE_LD_TILE)
          continue;
-      /* RGB565 (B5G6R5_UNORM) stores three 16-bit float lanes (mask 7) inside
-       * an 8-byte sample slot while its widened MSAA tile load reads four
-       * 16-bit lanes (mask 15); both share the 8-byte tile stride. */
-      const unsigned stride =
-         I->format == AGX_FORMAT_I32
-            ? (I->mask == 1 ? 4 : I->mask == 15 ? 16 : 0)
-            : I->format == AGX_FORMAT_F16 && I->mask == 7 &&
-                 I->op == AGX_OPCODE_ST_TILE
-                 ? 8
-            : I->mask != 15 ? 0
-            : I->format == AGX_FORMAT_U8NORM ? 4
-            : I->format == AGX_FORMAT_F16 ? 8 : 0;
-      if (!stride ||
-          (tile_stride && tile_stride != stride) ||
-          I->explicit_coords || (I->pixel_offset % stride) ||
+      unsigned lane_B = 0;
+      switch (I->format) {
+      case AGX_FORMAT_I8:
+      case AGX_FORMAT_U8NORM:
+      case AGX_FORMAT_S8NORM:
+      case AGX_FORMAT_SRGBA8:
+         lane_B = 1;
+         break;
+      case AGX_FORMAT_I16:
+      case AGX_FORMAT_F16:
+      case AGX_FORMAT_U16NORM:
+      case AGX_FORMAT_S16NORM:
+         lane_B = 2;
+         break;
+      case AGX_FORMAT_I32:
+      case AGX_FORMAT_RGB10A2:
+      case AGX_FORMAT_RG11B10F:
+      case AGX_FORMAT_RGB9E5:
+         lane_B = 4;
+         break;
+      default:
+         break;
+      }
+      if (!lane_B || I->mask < 1 || I->mask > 15 ||
+          ((I->format == AGX_FORMAT_RGB10A2 || I->format == AGX_FORMAT_RGB9E5) &&
+           I->mask != 1) ||
+          (I->format == AGX_FORMAT_F16 && I->mask == 7 &&
+           (I->op == AGX_OPCODE_LD_TILE || (I->pixel_offset % 8))) ||
+          I->explicit_coords || (I->pixel_offset % lane_B) ||
           I->pixel_offset >= AGX_G17P_MAX_BYTES_PER_SAMPLE)
          AGX3_ORDER_REFUSE();
-      tile_stride = stride;
       if (I->op == AGX_OPCODE_ST_TILE) {
          BITSET_SET(offsets, I->pixel_offset);
          stores++;
@@ -17188,10 +17200,11 @@ agx3_order_g18_msaa_tile_ops(agx_context *ctx)
    }
    uint16_t sorted_offsets[AGX_MAX_RTS];
    unsigned offset_idx = 0;
-   for (unsigned off = 0; off < AGX_G17P_MAX_BYTES_PER_SAMPLE;
-        off += tile_stride) {
-      if (BITSET_TEST(offsets, off))
-         sorted_offsets[offset_idx++] = off;
+   unsigned off;
+   BITSET_FOREACH_SET(off, offsets, AGX_G17P_MAX_BYTES_PER_SAMPLE) {
+      if (offset_idx == ARRAY_SIZE(sorted_offsets))
+         AGX3_ORDER_REFUSE();
+      sorted_offsets[offset_idx++] = off;
    }
    if (offset_idx != partitions)
       AGX3_ORDER_REFUSE();
