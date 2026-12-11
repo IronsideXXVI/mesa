@@ -16326,9 +16326,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
 
          if (agx_is_vertex_store(I)) {
             /* Use a bounded staging allocation independent of GPR indices.
-             * Each scalar is consumed immediately, before its slot/address
-             * can be reused. A still-live general producer sharing the slot
-             * must retire before the staging COPY reuses it. */
+             * A still-live general producer sharing the slot must retire
+             * before the staging COPY reuses it. */
             const uint8_t stage_slot = g17p_terminal_outputs
                ? g17p_outputs_staged % nslots + 1
                : (g17p_position_protocol || g17p_user_output_protocol)
@@ -16400,6 +16399,19 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             g18g_other_staging_end =
                MAX2(g18g_other_staging_end, staging_half + 2);
             outstanding &= (uint16_t)~stage_wait;
+            if (!g17p_position_protocol && !g17p_user_output_protocol) {
+               /* UVSW consumes its two staging halves asynchronously and
+                * signals stage_slot (f12) when done. Hold those halves in
+                * staging_banks and keep stage_slot outstanding so a following
+                * staged image/texture operation or wrapped vertex store does
+                * not overwrite them before UVSW finishes reading them. */
+               image_write_slots &= (uint16_t)~(stage_wait | staging_bit);
+               agx3_staging_forget(&staging_banks, stage_wait | staging_bit);
+               if (!agx3_staging_hold(&staging_banks, staging_half, 2,
+                                      stage_slot))
+                  AGX3_REFUSE(I);
+               outstanding |= staging_bit;
+            }
             if (g17p_user_output_protocol) {
                /* Nonterminal stores can be followed by GPR/slot reuse, so
                 * retain the existing immediate retirement there. A terminal
