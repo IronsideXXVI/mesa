@@ -2670,14 +2670,54 @@ test_g18g_ms_mrt_rgba8_and_sparse(void)
                AGX_NATIVE_TILE_BUFFER_BYTES, 2048);
          CHECK(agx_g18g_ms_mrt_mask(&tib) == BITFIELD_MASK(count));
 
-         /* Background reload compiles cleanly via G18G MS MRT protocol. */
-         struct agx_bg_eot_key bg = { .tib = tib };
-         for (unsigned rt = 0; rt < count; ++rt)
-            bg.op[rt] = AGX_BG_LOAD;
+         /* Background reload, clear, and mixed clear+reload compile cleanly via
+          * G18G MS MRT protocol. */
+         for (unsigned mode = 0; mode < 3; ++mode) {
+            struct agx_bg_eot_key bg = { .tib = tib };
+            for (unsigned rt = 0; rt < count; ++rt) {
+               if (mode == 0)
+                  bg.op[rt] = AGX_BG_LOAD;
+               else if (mode == 1)
+                  bg.op[rt] = AGX_BG_CLEAR;
+               else
+                  bg.op[rt] = (rt == 0) ? AGX_BG_CLEAR : AGX_BG_LOAD;
+            }
+            const bool expect_txf = mode != 1;
+            if (mode != 0)
+               bg.reserved_preamble = (expect_txf ? 8 : 4) + 8 * count;
+            struct agx_shader_part part = {0};
+            CHECK(agx_compile_background_shader(&dev, &bg, &part));
+            CHECK(part.info.binary_size > 0 && part.info.agx3_staging_known &&
+                  !part.info.scratch_size && part.info.uses_txf == expect_txf);
+            free(part.binary);
+         }
+      }
+
+      /* Also verify all-clear MS MRT backgrounds for R32_UINT and RGBA32F. */
+      const enum pipe_format raw_fmts[2] = {
+         PIPE_FORMAT_R32_UINT,
+         PIPE_FORMAT_R32G32B32A32_FLOAT,
+      };
+      for (unsigned f = 0; f < ARRAY_SIZE(raw_fmts); ++f) {
+         const enum pipe_format fmts[2] = { raw_fmts[f], raw_fmts[f] };
+         const unsigned tib_bytes =
+            raw_fmts[f] == PIPE_FORMAT_R32G32B32A32_FLOAT
+               ? 65536
+               : AGX_NATIVE_TILE_BUFFER_BYTES;
+         struct agx_tilebuffer_layout tib =
+            agx_build_tilebuffer_layout_with_limits(
+               fmts, 2, samples, false, AGX_G17P_MAX_BYTES_PER_SAMPLE,
+               tib_bytes, 2048);
+         CHECK(agx_g18g_ms_mrt_mask(&tib) == 0x3);
+         struct agx_bg_eot_key bg = {
+            .tib = tib,
+            .op = { AGX_BG_CLEAR, AGX_BG_CLEAR },
+            .reserved_preamble = 4 + 8 * 2,
+         };
          struct agx_shader_part part = {0};
          CHECK(agx_compile_background_shader(&dev, &bg, &part));
          CHECK(part.info.binary_size > 0 && part.info.agx3_staging_known &&
-               !part.info.scratch_size && part.info.uses_txf);
+               !part.info.scratch_size && !part.info.uses_txf);
          free(part.binary);
       }
 
