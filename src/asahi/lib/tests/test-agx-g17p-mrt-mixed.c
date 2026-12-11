@@ -2646,6 +2646,323 @@ test_g18g_rgba16f_nan_preserving_reload_and_zero_mask(void)
    return 0;
 }
 
+static int
+test_g18g_ms_mrt_rgba8_and_sparse(void)
+{
+   const struct agx_device dev = {
+      .chip = AGX_CHIP_G18G,
+      .params = {
+         .gpu_generation = 18,
+         .gpu_variant = 'G',
+      },
+   };
+
+   /* 1. Homogeneous 2- and 3-target RGBA8 MSAA2/MSAA4 layouts are admitted by
+    * agx_g18g_ms_mrt_mask(), while mixed RGBA8 + R32 layouts are rejected. */
+   for (unsigned samples = 2; samples <= 4; samples += 2) {
+      for (unsigned count = 2; count <= 3; ++count) {
+         enum pipe_format fmts[AGX_MAX_RENDER_TARGETS] = {0};
+         for (unsigned rt = 0; rt < count; ++rt)
+            fmts[rt] = PIPE_FORMAT_R8G8B8A8_UNORM;
+         struct agx_tilebuffer_layout tib =
+            agx_build_tilebuffer_layout_with_limits(
+               fmts, count, samples, false, AGX_G17P_MAX_BYTES_PER_SAMPLE,
+               AGX_NATIVE_TILE_BUFFER_BYTES, 2048);
+         CHECK(agx_g18g_ms_mrt_mask(&tib) == BITFIELD_MASK(count));
+
+         /* Background reload, clear, and mixed clear+reload compile cleanly via
+          * G18G MS MRT protocol. */
+         for (unsigned mode = 0; mode < 3; ++mode) {
+            struct agx_bg_eot_key bg = { .tib = tib };
+            for (unsigned rt = 0; rt < count; ++rt) {
+               if (mode == 0)
+                  bg.op[rt] = AGX_BG_LOAD;
+               else if (mode == 1)
+                  bg.op[rt] = AGX_BG_CLEAR;
+               else
+                  bg.op[rt] = (rt == 0) ? AGX_BG_CLEAR : AGX_BG_LOAD;
+            }
+            const bool expect_txf = mode != 1;
+            if (mode != 0)
+               bg.reserved_preamble = (expect_txf ? 8 : 4) + 8 * count;
+            struct agx_shader_part part = {0};
+            CHECK(agx_compile_background_shader(&dev, &bg, &part));
+            CHECK(part.info.binary_size > 0 && part.info.agx3_staging_known &&
+                  !part.info.scratch_size && part.info.uses_txf == expect_txf);
+            free(part.binary);
+         }
+      }
+
+      /* Also verify all-clear MS MRT backgrounds for R32_UINT and RGBA32F. */
+      const enum pipe_format raw_fmts[2] = {
+         PIPE_FORMAT_R32_UINT,
+         PIPE_FORMAT_R32G32B32A32_FLOAT,
+      };
+      for (unsigned f = 0; f < ARRAY_SIZE(raw_fmts); ++f) {
+         const enum pipe_format fmts[2] = { raw_fmts[f], raw_fmts[f] };
+         const unsigned tib_bytes =
+            raw_fmts[f] == PIPE_FORMAT_R32G32B32A32_FLOAT
+               ? 65536
+               : AGX_NATIVE_TILE_BUFFER_BYTES;
+         struct agx_tilebuffer_layout tib =
+            agx_build_tilebuffer_layout_with_limits(
+               fmts, 2, samples, false, AGX_G17P_MAX_BYTES_PER_SAMPLE,
+               tib_bytes, 2048);
+         CHECK(agx_g18g_ms_mrt_mask(&tib) == 0x3);
+         struct agx_bg_eot_key bg = {
+            .tib = tib,
+            .op = { AGX_BG_CLEAR, AGX_BG_CLEAR },
+            .reserved_preamble = 4 + 8 * 2,
+         };
+         struct agx_shader_part part = {0};
+         CHECK(agx_compile_background_shader(&dev, &bg, &part));
+         CHECK(part.info.binary_size > 0 && part.info.agx3_staging_known &&
+               !part.info.scratch_size && !part.info.uses_txf);
+         free(part.binary);
+      }
+
+      const enum pipe_format mixed_fmts[2] = {
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_R32_UINT,
+      };
+      struct agx_tilebuffer_layout mixed =
+         agx_build_tilebuffer_layout_with_limits(
+            mixed_fmts, 2, samples, false, AGX_G17P_MAX_BYTES_PER_SAMPLE,
+            AGX_NATIVE_TILE_BUFFER_BYTES, 2048);
+      CHECK(agx_g18g_ms_mrt_mask(&mixed) == 0);
+   }
+
+   /* 2. Sparse G18G MSAA4 RGBA8 MRT fragment epilog writing RT0 (offset 0) and
+    * RT2 (offset 8) without RT1 compiles and packs cleanly. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "g18g_ms4_sparse_mrt_epilog");
+      nir_def *c0 = nir_load_exported_agx(&b, 4, 32, .base = 8);
+      nir_def *c2 = nir_load_exported_agx(&b, 4, 32, .base = 24);
+      nir_def *cov = nir_load_active_samples_agx(&b);
+      nir_store_local_pixel_agx(&b, c0, cov, nir_undef(&b, 2, 16),
+                                .base = 0, .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R8_UNORM,
+                                .target = 0);
+      nir_store_local_pixel_agx(&b, c2, cov, nir_undef(&b, 2, 16),
+                                .base = 8, .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R8_UNORM,
+                                .target = 2);
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {
+         .dev = agx_gather_device_key(&dev),
+         .secondary = true,
+         .no_preamble = true,
+         .fs.nr_samples = 4,
+      };
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+      CHECK(part.info.binary_size > 0);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   return 0;
+}
+
+static int
+test_g18g_native_mixed_norm16_eot(void)
+{
+   const struct agx_device dev = {
+      .chip = AGX_CHIP_G18G,
+      .params = {
+         .gpu_generation = 18,
+         .gpu_variant = 'G',
+      },
+   };
+
+   const enum pipe_format formats[6] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_R16G16_UNORM,
+      PIPE_FORMAT_R16G16_SNORM,
+      PIPE_FORMAT_R8G8_SNORM,
+      PIPE_FORMAT_R16G16_FLOAT,
+      PIPE_FORMAT_R8G8_UINT,
+   };
+   struct agx_tilebuffer_layout tib =
+      agx_build_tilebuffer_layout_g18_mixed(formats, 6);
+   CHECK(agx_g18g_native_mixed_epilog_mask(&tib) == BITFIELD_MASK(6));
+
+   static const uint8_t class_selector[] = {0x55, 0x15, 0x35, 0x75, 0x95};
+   struct agx_shader_key key = {
+      .dev = agx_gather_device_key(&dev),
+      .no_preamble = true,
+      .g18_native_mixed = true,
+      .g17p_mrt_eot_count = 6,
+   };
+   agx_g17p_configure_rt0_eot_key(formats[0], &key);
+   uint8_t offsets[6];
+   for (unsigned rt = 0; rt < 6; ++rt) {
+      int cls = agx_g18g_native_mixed_eot_class(formats[rt]);
+      CHECK(cls >= 0 && cls < (int)ARRAY_SIZE(class_selector));
+      key.g17p_mrt_eot_selectors[rt] = class_selector[cls];
+      offsets[rt] = tib._offset_B[rt];
+   }
+   CHECK(key.g17p_mrt_eot_selectors[1] == 0x95);
+   CHECK(key.g17p_mrt_eot_selectors[2] == 0x95);
+
+   struct agx_shader_part part = {0};
+   CHECK(compile_eot(6, formats, offsets, &key, &part));
+   CHECK(part.info.binary_size > 0 && part.info.agx3_staging_known &&
+         part.info.agx3_staging_halfs == 8 * 6);
+   free(part.binary);
+   return 0;
+}
+
+static int
+test_g18g_ms_mrt_mixed_and_octa(void)
+{
+   const struct agx_device dev = {
+      .chip = AGX_CHIP_G18G,
+      .params = {
+         .gpu_generation = 18,
+         .gpu_variant = 'G',
+      },
+   };
+
+   /* 1. Mixed-format 3-target MSAA2/MSAA4 layouts (RGBA8 + RGBA16F + RGBA16I
+    * and RGBA8 + RGBA16F + RGBA32U) compile cleanly for clear, reload, and
+    * mixed clear+reload backgrounds when mixed_mrt is keyed. */
+   const enum pipe_format mixed_sets[2][3] = {
+      {
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_R16G16B16A16_FLOAT,
+         PIPE_FORMAT_R16G16B16A16_SINT,
+      },
+      {
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_R16G16B16A16_FLOAT,
+         PIPE_FORMAT_R32G32B32A32_UINT,
+      },
+   };
+   for (unsigned samples = 2; samples <= 4; samples += 2) {
+      for (unsigned s = 0; s < ARRAY_SIZE(mixed_sets); ++s) {
+         struct agx_tilebuffer_layout tib =
+            agx_build_tilebuffer_layout_resident(mixed_sets[s], 3, samples,
+                                                 false, 48, 98304, 2048, 0);
+         CHECK(!agx_tilebuffer_spills(&tib));
+         for (unsigned mode = 0; mode < 3; ++mode) {
+            struct agx_bg_eot_key bg = {
+               .tib = tib,
+               .mixed_mrt = true,
+            };
+            for (unsigned rt = 0; rt < 3; ++rt) {
+               if (mode == 0)
+                  bg.op[rt] = AGX_BG_LOAD;
+               else if (mode == 1)
+                  bg.op[rt] = AGX_BG_CLEAR;
+               else
+                  bg.op[rt] = (rt == 0) ? AGX_BG_CLEAR : AGX_BG_LOAD;
+            }
+            const bool expect_txf = mode != 1;
+            if (mode != 0)
+               bg.reserved_preamble = (expect_txf ? 8 : 4) + 8 * 3;
+            struct agx_shader_part part = {0};
+            CHECK(agx_compile_background_shader(&dev, &bg, &part));
+            CHECK(part.info.binary_size > 0 && part.info.agx3_staging_known &&
+                  !part.info.scratch_size && part.info.uses_txf == expect_txf);
+            free(part.binary);
+         }
+      }
+
+      /* 2. Eight-target RGBA8 MSAA2/MSAA4 clear and reload backgrounds compile
+       * cleanly when mixed_mrt is keyed. */
+      enum pipe_format octa[AGX_MAX_RENDER_TARGETS];
+      for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt)
+         octa[rt] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      struct agx_tilebuffer_layout tib =
+         agx_build_tilebuffer_layout_resident(octa, AGX_MAX_RENDER_TARGETS,
+                                              samples, false, 48, 98304, 2048,
+                                              0);
+      CHECK(!agx_tilebuffer_spills(&tib));
+      for (unsigned mode = 0; mode < 2; ++mode) {
+         struct agx_bg_eot_key bg = {
+            .tib = tib,
+            .mixed_mrt = true,
+         };
+         for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt)
+            bg.op[rt] = mode == 0 ? AGX_BG_CLEAR : AGX_BG_LOAD;
+         if (mode == 0)
+            bg.reserved_preamble = 4 + 8 * AGX_MAX_RENDER_TARGETS;
+         struct agx_shader_part part = {0};
+         CHECK(agx_compile_background_shader(&dev, &bg, &part));
+         CHECK(part.info.binary_size > 0 && part.info.agx3_staging_known &&
+               !part.info.scratch_size && part.info.uses_txf == (mode == 1));
+         free(part.binary);
+      }
+   }
+
+   /* 3. Mixed-format 3-target MSAA4 epilog (RGBA16F @ 0, RGBA16I @ 8,
+    * RGBA8 @ 16) and 8-target RGBA8 MSAA4 epilog (offsets 0..28) compile
+    * cleanly with keyed tile partitions. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "g18g_ms4_mixed_mrt_epilog");
+      nir_def *c0 = nir_load_exported_agx(&b, 4, 32, .base = 0);
+      nir_def *c1 = nir_load_exported_agx(&b, 4, 16, .base = 8);
+      nir_def *c2 = nir_load_exported_agx(&b, 4, 16, .base = 16);
+      nir_def *cov = nir_load_active_samples_agx(&b);
+      nir_store_local_pixel_agx(&b, c1, cov, nir_undef(&b, 2, 16),
+                                .base = 0, .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R16_FLOAT, .target = 1);
+      nir_store_local_pixel_agx(&b, c2, cov, nir_undef(&b, 2, 16),
+                                .base = 8, .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R16_UINT, .target = 2);
+      nir_store_local_pixel_agx(&b, c0, cov, nir_undef(&b, 2, 16),
+                                .base = 16, .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R8_UNORM, .target = 0);
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {
+         .dev = agx_gather_device_key(&dev),
+         .secondary = true,
+         .no_preamble = true,
+         .fs.nr_samples = 4,
+      };
+      BITSET_SET(key.g17p_tile_partitions, 0);
+      BITSET_SET(key.g17p_tile_partitions, 8);
+      BITSET_SET(key.g17p_tile_partitions, 16);
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+      CHECK(part.info.binary_size > 0);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "g18g_ms4_octa_mrt_epilog");
+      nir_def *cov = nir_load_active_samples_agx(&b);
+      for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt) {
+         nir_def *c = nir_load_exported_agx(&b, 4, 32, .base = 8 * rt);
+         nir_store_local_pixel_agx(&b, c, cov, nir_undef(&b, 2, 16),
+                                   .base = 4 * rt, .write_mask = 0xf,
+                                   .format = PIPE_FORMAT_R8_UNORM,
+                                   .target = rt);
+      }
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {
+         .dev = agx_gather_device_key(&dev),
+         .secondary = true,
+         .no_preamble = true,
+         .fs.nr_samples = 4,
+      };
+      for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt)
+         BITSET_SET(key.g17p_tile_partitions, 4 * rt);
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+      CHECK(part.info.binary_size > 0);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   return 0;
+}
+
 int
 main(void)
 {
@@ -2659,7 +2976,10 @@ main(void)
        test_blended_epilogs() || test_preserved_blended_epilogs() ||
        test_wide_samples() || test_multisample_background_load() ||
        test_g17p_packed_bg_clear_and_reload() ||
-       test_g18g_rgba16f_nan_preserving_reload_and_zero_mask())
+       test_g18g_rgba16f_nan_preserving_reload_and_zero_mask() ||
+       test_g18g_ms_mrt_rgba8_and_sparse() ||
+       test_g18g_ms_mrt_mixed_and_octa() ||
+       test_g18g_native_mixed_norm16_eot())
       return 1;
 
    printf("G17P mixed-format MRT: %u checks PASS\n", checks);

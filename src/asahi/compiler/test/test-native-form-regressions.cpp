@@ -7595,9 +7595,9 @@ TEST(NativeForms, CooperativeMatrixDefaultsFollowTheImplementedEncoding)
       EXPECT_TRUE(agx_chip_cooperative_matrix_supported(chip));
    }
 
-   /* M5 has the AGX3C path; G18G has no cooperative-matrix implementation. */
+   /* M5 has the AGX3C path; G18G has the AGX3D 8x8 matmad path. */
    EXPECT_TRUE(agx_chip_cooperative_matrix_supported(AGX_CHIP_G17G));
-   EXPECT_FALSE(agx_chip_cooperative_matrix_supported(AGX_CHIP_G18G));
+   EXPECT_TRUE(agx_chip_cooperative_matrix_supported(AGX_CHIP_G18G));
 }
 
 /* An AGX3B 2D-array comparison keeps a nonzero constant level or bias in a
@@ -9334,7 +9334,13 @@ TEST(NativeForms, Agx3bMixedFloatModifierFoldingOrder)
             has_half |= alu->src[s].size == AGX_SIZE_16;
             has_mod |= alu->src[s].abs || alu->src[s].neg;
          }
-         EXPECT_FALSE(has_half && has_mod);
+         if (op_idx == 1) {
+            /* AGX3B FADD natively encodes plain f16 + modified f32 via
+             * agx3_falu_add_mod_runtime regardless of operand order. */
+            EXPECT_TRUE(has_half && has_mod);
+         } else {
+            EXPECT_FALSE(has_half && has_mod);
+         }
          ralloc_free(mem);
       }
    }
