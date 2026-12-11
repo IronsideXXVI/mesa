@@ -23848,6 +23848,44 @@ TEST_F(AGX3PackBinary, M5VertexStoreWrapWaitsOnPriorUvswSlot)
              code + bin.size);
 }
 
+/* On G18G (M6), all-half register shifts (BFI/sll and BFEIL/srl with a 16-bit
+ * register shift count) encode 8-bit half register indices (0..255), matching
+ * agx3_alu_shift_reg(). High-pressure geometry shaders in 8bit_storage place
+ * operands at halves >= 128 and must pack and transcode cleanly to AGX3D. */
+TEST_F(AGX3PackBinary, G18GHalfRegisterShiftsAcceptHighHalves)
+{
+   for (bool right : {false, true}) {
+      SCOPED_TRACE(right ? "srl" : "sll");
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.no_stop = true;
+
+      agx_index dest = agx_register(168, AGX_SIZE_16);
+      agx_index value = agx_register(133, AGX_SIZE_16);
+      agx_index shift = agx_register(194, AGX_SIZE_16);
+      value.discard = true;
+      shift.cache = true;
+      if (right)
+         agx_bfeil_to(b, dest, agx_immediate(0), value, shift, 0);
+      else
+         agx_bfi_to(b, dest, agx_immediate(0), value, shift, 0);
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      EXPECT_GT(bin.size, 0u);
+
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      EXPECT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << "AGX3D transcode failed at +0x" << std::hex << fail_off << ": "
+         << (why ? why : "?");
+   }
+}
+
 /* G18G packs immediate arithmetic right shifts through agx3_alu_asr_imm32(),
  * agx3_alu_asr_imm16_to32(), and agx3_alu_asr_imm16() on AGX3C before
  * transcoding to AGX3D. All three share GPU1's 8-slot scoreboard wait mask
