@@ -10445,6 +10445,7 @@ build_g18_msaa4_fs_epilog_ex(nir_builder *b,
          NIR_PASS(progress, b->shader, nir_opt_dead_cf);
          NIR_PASS(progress, b->shader, nir_opt_dce);
       } while (progress);
+      NIR_PASS(_, b->shader, agx_nir_hoist_g17p_zs_writes);
    }
 
    NIR_PASS(_, b->shader, agx_nir_lower_g18_tile_samples, key->nr_samples);

@@ -10375,6 +10375,77 @@ test_g18g_texture_gather_offsets(void)
    return ok;
 }
 
+static bool
+test_g18g_multisample_a2c_sample_mask(void)
+{
+   bool ok = true;
+
+   /* 1. Whole-framebuffer constant targets BITFIELD_MASK(samples) (0x3 at 2x,
+    *    0xf at 4x) must compile via the G18G full sample-mask path, while a
+    *    partial constant target (0x5 at 4x) must remain refused. */
+   static const struct {
+      unsigned samples;
+      uint16_t target;
+      bool expect_ok;
+   } mask_cases[] = {
+      {2, 0x3, true},
+      {4, 0xf, true},
+      {4, 0x5, false},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(mask_cases); ++i) {
+      nir_shader *nir = build_fs_constant_target_alpha_discard(mask_cases[i].target);
+      struct agx_shader_key key = {
+         .dev.encoding = AGX_ISA_ENCODING_AGX3C,
+         .dev.emit_agx3d = true,
+         .dev.chip = AGX_CHIP_G18G,
+         .no_preamble = true,
+         .fs.nr_samples = mask_cases[i].samples,
+      };
+      struct agx_shader_part part = {0};
+      const bool compiled = agx_compile_shader_nir(nir, &key, &part);
+      ok &= compiled == mask_cases[i].expect_ok;
+      if (mask_cases[i].expect_ok)
+         ok &= (part.info.g18_sample_mask_forms & AGX_G18_SAMPLE_MASK_FULL) != 0;
+      free(part.binary);
+      ralloc_free(nir);
+   }
+
+   /* 2. agx_nir_lower_g18_tile_samples must intersect a dynamic non-coverage
+    *    mask (such as an exported gl_SampleMask) with load_active_samples_agx,
+    *    while leaving an already coverage-derived mask untouched. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "G18G dynamic tile mask");
+      nir_def *exported_mask = nir_load_exported_agx(&b, 1, 16, .base = 7);
+      nir_def *colour = nir_load_exported_agx(&b, 4, 32, .base = 8);
+      nir_store_local_pixel_agx(&b, colour, exported_mask,
+                                nir_undef(&b, 2, 16), .base = 0,
+                                .write_mask = 0xf,
+                                .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+                                .target = 0);
+      ok &= agx_nir_lower_g18_tile_samples(b.shader, 4);
+      /* Running a second time must be a no-op since the mask is now derived
+       * from load_active_samples_agx. */
+      ok &= !agx_nir_lower_g18_tile_samples(b.shader, 4);
+
+      bool found_active = false;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_active_samples_agx)
+               found_active = true;
+         }
+      }
+      ok &= found_active;
+      ralloc_free(b.shader);
+   }
+
+   return ok;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -10868,6 +10939,7 @@ main(int argc, char **argv)
    RUN(test_g17p_buffer_image_bounds);
    RUN(test_agx3c_vbo_packed_zero_select);
    RUN(test_g18g_texture_gather_offsets);
+   RUN(test_g18g_multisample_a2c_sample_mask);
 #undef RUN
 
    for (unsigned e = 0; e < ARRAY_SIZE(encodings); ++e) {
