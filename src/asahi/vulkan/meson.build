@@ -1428,7 +1428,8 @@ if with_tests and ld_args_gc_sections.length() > 0
         '-Wl,--wrap=vk_meta_lookup_object',
         '-Wl,--wrap=vk_meta_create_image_view',
         '-Wl,--wrap=vk_meta_copy_buffer_addresses',
-        '-Wl,--wrap=vk_meta_get_pipeline_layout'],
+        '-Wl,--wrap=vk_meta_get_pipeline_layout',
+        '-Wl,--wrap=hk_pool_upload'],
       gnu_symbol_visibility : 'hidden'), suite : ['asahi'])
   test(
     'hk_sparse_formats', executable('hk_sparse_formats_test',
