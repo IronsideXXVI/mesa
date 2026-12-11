@@ -11673,6 +11673,38 @@ TEST_F(AGX3PackBinary, G17PLinearCenterInterpolationMatchesNative)
 }
 
 
+/* Scheduling an SSBO store after point-size writeout leaves no encoding for
+ * that output unless the sink restores the terminal writeout (mesa#2326). */
+TEST_F(AGX3PackBinary, VertexStoreBeforeTerminalOutputs)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   b->shader->stage = MESA_SHADER_VERTEX;
+
+   agx_index zero = agx_mov_imm(b, 32, 0);
+   agx_index one = agx_mov_imm(b, 32, 0x3f800000);
+   for (unsigned i = 0; i < 5; ++i)
+      agx_st_vary(b, agx_immediate(i), i < 3 ? zero : one);
+
+   agx_index value = agx_mov(b, agx_uniform(10, AGX_SIZE_32));
+   agx_instr *store =
+      agx_device_store(b, value, agx_uniform(12, AGX_SIZE_64), agx_immediate(0),
+                       AGX_FORMAT_I32, 1, 0, false);
+   agx_stop(b);
+
+   ASSERT_TRUE(agx3_sink_vertex_outputs(b->shader));
+   unsigned next = 0;
+   bool seen_store = false;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I == store)
+         seen_store = true;
+      if (I->op == AGX_OPCODE_ST_VARY) {
+         EXPECT_TRUE(seen_store);
+         EXPECT_EQ(I->src[0].value, next++);
+      }
+   }
+   EXPECT_EQ(next, 5u);
+}
+
 TEST_F(AGX3PackBinary, SixOutputTailSinkingPreservesValuesThroughRA)
 {
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
