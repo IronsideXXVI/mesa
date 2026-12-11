@@ -448,12 +448,16 @@ agx_compile_background_shader(const struct agx_device *dev,
    compiler_key.g18_native_mixed =
       dev->chip == AGX_CHIP_G18G &&
       agx_g18g_native_mixed_mask(&key->tib) != 0;
-   /* Native464's resident three-target MS background owns a combined
+   /* Native464's resident multi-target MS background owns a combined
     * class252 transaction. The packer validates every sample/partition and
     * emits its single acquire, without generic per-store class12 releases.
     * Preserve the established single-target MS dependency path above. */
-   if (dev->chip == AGX_CHIP_G18G && background_targets == 3 &&
-       util_bitcount(agx_g18g_ms_mrt_mask(&key->tib)) == 3)
+   if (dev->chip == AGX_CHIP_G18G && background_targets >= 2 &&
+       ((background_targets <= 3 &&
+         util_bitcount(agx_g18g_ms_mrt_mask(&key->tib)) == background_targets) ||
+        (key->mixed_mrt &&
+         (key->tib.nr_samples == 2 || key->tib.nr_samples == 4) &&
+         !key->tib.layered && !agx_tilebuffer_spills(&key->tib))))
       compiler_key.fs.ignore_tib_dependencies = true;
    /* A reload binds texture/sampler pointers in u0..7. A mixed G18
     * background must place clear values after both pointers. */
@@ -994,7 +998,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
           * RGB10A2 and R11G11B10F) in all 39 workloads. Each class has its
           * IMGWBLK selector; only R11G11B10F differs from the G17P selector
           * table, whose W32 raw-word choice (0x35) is f29 = 2. */
-         static const uint8_t class_selector[] = {0x55, 0x15, 0x35, 0x75};
+         static const uint8_t class_selector[] = {0x55, 0x15, 0x35, 0x75, 0x95};
          for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt) {
             if (key->op[rt] == AGX_EOT_STORE) {
                const enum pipe_format format = key->tib.logical_format[rt];
