@@ -16826,11 +16826,11 @@ agx3_sink_vertex_outputs(agx_context *ctx)
          break;
       }
       case AGX_OPCODE_ATOMIC:
+      case AGX_OPCODE_DEVICE_STORE:
          /* UVS is invocation-private output storage, disjoint from device
-          * memory. Delay only its stores, retaining the relative order of
-          * every atomic and memory access. SSA output values remain live
-          * until the terminal bundle because this runs before RA. Barriers,
-          * other side effects and control flow still refuse below. */
+          * memory. Delay only its stores, preserving the order of device
+          * memory accesses. SSA output values remain live until the terminal
+          * bundle. Barriers and control flow still refuse below. */
          break;
       default:
          /* Pure SSA producers may move relative to vertex writeout. Their
