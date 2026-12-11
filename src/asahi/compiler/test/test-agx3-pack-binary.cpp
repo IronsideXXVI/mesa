@@ -23885,3 +23885,58 @@ TEST_F(AGX3PackBinary, G18GHalfRegisterShiftsAcceptHighHalves)
          << (why ? why : "?");
    }
 }
+
+/* G18G packs immediate arithmetic right shifts through agx3_alu_asr_imm32(),
+ * agx3_alu_asr_imm16_to32(), and agx3_alu_asr_imm16() on AGX3C before
+ * transcoding to AGX3D. All three share GPU1's 8-slot scoreboard wait mask
+ * (f45..f52); waiting on slots 7 and 8 (bits 6 and 7) must pack and transcode
+ * cleanly rather than refusing with AGX3B's 6-slot limit. */
+TEST_F(AGX3PackBinary, G18GImmediateAsrEncodesSlots7And8)
+{
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      for (unsigned slot = 0; slot < 8; ++slot) {
+         agx_index dst = agx_register(2 * slot, AGX_SIZE_32);
+         agx_instr *ld = agx_device_load_to(b, dst, base, agx_immediate(4 * slot),
+                                            AGX_FORMAT_I32, 1, 0, false);
+         ld->coherent = true;
+      }
+
+      /* Slots 7 and 8 carry r6 (half 12) and r7 (half 14). */
+      if (mode == 0) {
+         agx_asr_to(b, agx_register(16, AGX_SIZE_32),
+                    agx_register(12, AGX_SIZE_32), agx_immediate(24));
+         agx_asr_to(b, agx_register(18, AGX_SIZE_32),
+                    agx_register(14, AGX_SIZE_32), agx_immediate(16));
+      } else if (mode == 1) {
+         agx_asr_to(b, agx_register(16, AGX_SIZE_16),
+                    agx_register(12, AGX_SIZE_16), agx_immediate(8));
+         agx_asr_to(b, agx_register(17, AGX_SIZE_16),
+                    agx_register(14, AGX_SIZE_16), agx_immediate(4));
+      } else {
+         agx_asr_to(b, agx_register(16, AGX_SIZE_32),
+                    agx_register(12, AGX_SIZE_16), agx_immediate(8));
+         agx_asr_to(b, agx_register(18, AGX_SIZE_32),
+                    agx_register(14, AGX_SIZE_16), agx_immediate(4));
+      }
+
+      agx_device_store(b, agx_register(16, AGX_SIZE_32), base,
+                       agx_immediate(64), AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << "mode " << mode << ": " << agx3_last_pack_refusal();
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << "mode " << mode << ": transcode failed at " << fail_off << ": "
+         << (why ? why : "");
+   }
+}
