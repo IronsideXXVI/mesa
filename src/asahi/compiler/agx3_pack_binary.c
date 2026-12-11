@@ -10878,8 +10878,9 @@ agx3_stage_runs_as_kernel(mesa_shader_stage stage)
  *    width/mask pairs among the 169 fragment stores, full masks in the 208
  *    background stores), and one word (mask 1) for a packed RGB10A2 target
  *    (R11G11B10F reaches the tile as its raw W32 word);
- *  - lldcol: the four forms of the 26 fragment reads -- 8-bit lanes mask 15,
- *    16-bit lanes mask 7 or 15, one 32-bit word (mask 1).
+ *  - lldcol: framebuffer-fetch channel masks accepted by
+ *    agx3_tile_load_g18_mixed() -- masks 1, 3 and 15 at 8-, 16- and 32-bit
+ *    lanes, plus mask 7 at 16-bit lanes.
  *
  * Signed or 16-bit normalized tile formats and sRGB bytes have no witness. */
 static bool
@@ -10915,9 +10916,8 @@ agx3_g18_native_mixed_tile_form(const agx_instr *I)
       return false;
    }
 
-   return !load || (width == AGX3_TILE_W8 && I->mask == 15) ||
-          (width == AGX3_TILE_W16 && (I->mask == 7 || I->mask == 15)) ||
-          (width == AGX3_TILE_W32 && I->mask == 1);
+   return !load || I->mask == 1 || I->mask == 3 || I->mask == 15 ||
+          (width == AGX3_TILE_W16 && I->mask == 7);
 }
 
 /* A fragment epilog or background of a G18 single-sample mixed-format tile

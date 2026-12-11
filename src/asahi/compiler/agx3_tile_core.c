@@ -677,13 +677,14 @@ agx3_tile_load_g18_mixed(enum agx_isa_encoding enc, uint16_t dest,
        ranges_overlap(out, AGX3_TILE_MAX_LENGTH, len, sizeof(*len)))
       return false;
 
-   /* Native1130: the 26 reads of the 39 mixed fragments, at offsets 0..36,
-    * are these four forms with the whole-pixel immediate 1, slot f12 counting
-    * the reads from 1, f78 on the first and f74 = 2 on the last. */
-   const bool form = (width == AGX3_TILE_W8 && chan_mask == 15) ||
-                     (width == AGX3_TILE_W16 &&
-                      (chan_mask == 7 || chan_mask == 15)) ||
-                     (width == AGX3_TILE_W32 && chan_mask == 1);
+   /* Native1130 reads use the whole-pixel immediate 1, slot f12 counting the
+    * reads from 1, f78 on the first and f74 = 2 on the last.  Support the
+    * framebuffer-fetch channel masks accepted by agx3_tile_load() (1/3/15 at
+    * every width, plus 7 at W16) so 1-, 2-, 3- and 4-channel blended MRT
+    * attachments (R8/RG8/RGBA8, R16/RG16/RGB16/RGBA16, R32/RG32/RGBA32) load
+    * cleanly on G18G. */
+   const bool form = chan_mask == 1 || chan_mask == 3 || chan_mask == 15 ||
+                     (width == AGX3_TILE_W16 && chan_mask == 7);
    if (enc != AGX_ISA_ENCODING_AGX3C || !form || sample.reg || sample.kill ||
        sample.value != 1 || slot < 1 || slot > 8 ||
        !common_ok(dest, width, chan_mask, sample, enc, 0, tile_off) ||
