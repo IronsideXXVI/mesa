@@ -3100,12 +3100,16 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
          };
       }
       /* The 16x16 GEMM form that the kernel COMPUTE_MATRIX feature unlocks is
-       * AGX3C (M5) only; AGX3B offers just the 8x8 matmad, so cap it at 8 even
-       * if a kernel were to report the feature there. */
-      unsigned max_size =
-         ((pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
-          agx_chip_isa_encoding(pdev->dev.chip) == AGX_ISA_ENCODING_AGX3C) ? 16 : 8;
-      if (max_size == 16) {
+       * AGX3C (M5) only. AGX3B builds 16x16 floating-point products from four
+       * 8x8 tiles of its 8x8 matmad (agx_nir_lower_cmat); its integer
+       * products are the GEMM's alone. AGX3D has the 8x8 matmad too and gets
+       * the same tiles, but stays at 8 until the tiles are tested there. */
+      const enum agx_isa_encoding mm_enc = agx_chip_isa_encoding(pdev->dev.chip);
+      const bool gemm16 =
+         (pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
+         mm_enc == AGX_ISA_ENCODING_AGX3C;
+      unsigned max_size = gemm16 || mm_enc == AGX_ISA_ENCODING_AGX3B ? 16 : 8;
+      if (gemm16) {
          const struct {
             VkComponentTypeKHR a, b, c;
             VkBool32 sat;
