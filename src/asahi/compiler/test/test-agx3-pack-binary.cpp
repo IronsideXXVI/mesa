@@ -23940,3 +23940,82 @@ TEST_F(AGX3PackBinary, G18GImmediateAsrEncodesSlots7And8)
          << (why ? why : "");
    }
 }
+
+/* G18G packs R11G11B10_FLOAT and RGB9E5 vertex/tile unpacks through
+ * agx3_rgb10a2_unpack_encode_g18g() on AGX3C before transcoding to AGX3D.
+ * Both packed-float layouts share AGX3C's f40 layout selector (1 = RGB9E5,
+ * 2 = RG11B10) and must pack and transcode cleanly for retained and discarded
+ * sources. */
+TEST_F(AGX3PackBinary, G18GPackedFloatUnpackEncodesAndTranscodes)
+{
+   for (unsigned layout : {AGX3_PACKED_RGB10A2, AGX3_PACKED_RGB9E5,
+                           AGX3_PACKED_RG11B10}) {
+      for (bool discard : {false, true}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "layout=" << layout << " discard=" << discard);
+         const struct agx3_rgb10a2_unpack_desc d = {
+            .dest = 8,
+            .source = 2,
+            .wait_mask = 128,
+            .discard = discard,
+            .dest_hint = true,
+            .layout = static_cast<uint8_t>(layout),
+         };
+         uint8_t g18_bytes[16] = {0};
+         uint8_t g18_len = 0;
+         ASSERT_TRUE(agx3_rgb10a2_unpack_encode_g18g(
+            AGX_ISA_ENCODING_AGX3C, &d, g18_bytes, &g18_len));
+         EXPECT_EQ(g18_len, 10u);
+
+         if (discard) {
+            uint8_t m5_bytes[16] = {0};
+            uint8_t m5_len = 0;
+            ASSERT_TRUE(agx3_rgb10a2_unpack_encode(
+               AGX_ISA_ENCODING_AGX3C, &d, m5_bytes, &m5_len));
+            EXPECT_EQ(m5_len, g18_len);
+            EXPECT_EQ(memcmp(m5_bytes, g18_bytes, g18_len), 0);
+         }
+      }
+   }
+
+   /* Invalid layout > AGX3_PACKED_RG11B10 must still be refused. */
+   {
+      const struct agx3_rgb10a2_unpack_desc bad = {
+         .dest = 8, .source = 2, .layout = 3,
+      };
+      uint8_t out[16];
+      uint8_t len = 0;
+      EXPECT_FALSE(agx3_rgb10a2_unpack_encode_g18g(
+         AGX_ISA_ENCODING_AGX3C, &bad, out, &len));
+   }
+
+   for (enum agx_format fmt : {AGX_FORMAT_RGB9E5, AGX_FORMAT_RG11B10F}) {
+      for (bool discard : {false, true}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "fmt=" << fmt << " discard=" << discard);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         key.dev.chip = AGX_CHIP_G18G;
+         key.dev.emit_agx3d = true;
+         b->shader->stage = MESA_SHADER_VERTEX;
+
+         agx_index src = agx_register(2, AGX_SIZE_32);
+         src.discard = discard;
+         agx_index dst = agx_register(8, AGX_SIZE_32);
+         dst.channels_m1 = 2;
+         agx_unpack_rgb10a2_agx3_to(b, dst, src)->format = fmt;
+         agx_stop(b);
+
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         EXPECT_GT(bin.size, 0u);
+
+         const char *why = NULL;
+         unsigned fail_off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+            << "AGX3D transcode failed at +0x" << std::hex << fail_off << ": "
+            << (why ? why : "?");
+      }
+   }
+}
