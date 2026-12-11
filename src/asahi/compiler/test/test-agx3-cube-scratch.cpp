@@ -336,10 +336,13 @@ TEST(AGX3CubeScratch, G18GMsArrayUsesLowScratchUnderHighPressure)
    for (unsigned i = 0; i < nr_live; ++i)
       live[i] = agx_iadd(b, p4, agx_immediate(i + 1), 0);
 
+   agx_index c_vals[3];
+   for (unsigned c = 0; c < 3; ++c)
+      c_vals[c] = agx_mov_imm(b, 32, c);
    agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
    agx_instr *collect = agx_collect_to(b, coords, 3);
    for (unsigned c = 0; c < 3; ++c)
-      collect->src[c] = agx_mov_imm(b, 32, c);
+      collect->src[c] = c_vals[c];
 
    agx_index loaded = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
    agx_texture_load_to(b, loaded, coords, agx_immediate(0),
