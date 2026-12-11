@@ -2768,15 +2768,12 @@ test_g18g_ms_mrt_rgba8_and_sparse(void)
 static int
 test_g18g_native_mixed_norm16_eot(void)
 {
-   struct agx_device dev = {
+   const struct agx_device dev = {
+      .chip = AGX_CHIP_G18G,
       .params = {
          .gpu_generation = 18,
          .gpu_variant = 'G',
-         .chip_id = 0x8152,
-         .gpu_rev_id = 0x10,
       },
-      .chip = AGX_CHIP_G18G,
-      .isa_encoding = AGX_ISA_ENCODING_AGX3C,
    };
 
    const enum pipe_format formats[6] = {
@@ -2806,7 +2803,7 @@ test_g18g_native_mixed_norm16_eot(void)
       int cls = agx_g18g_native_mixed_eot_class(formats[rt]);
       CHECK(cls >= 0 && cls < (int)ARRAY_SIZE(class_selector));
       key.g17p_mrt_eot_selectors[rt] = class_selector[cls];
-      offsets[rt] = tib.offset_B[rt];
+      offsets[rt] = tib._offset_B[rt];
    }
    CHECK(key.g17p_mrt_eot_selectors[1] == 0x95);
    CHECK(key.g17p_mrt_eot_selectors[2] == 0x95);
