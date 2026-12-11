@@ -5651,17 +5651,61 @@ agx_remat_high_pressure_chains(agx_context *ctx)
 
             if (rem_over &&
                 util_dynarray_num_elements(&hot_blks, agx_block *) > 0) {
+               agx_block **hot = hot_blks.data;
+               const unsigned nr_hot =
+                  util_dynarray_num_elements(&hot_blks, agx_block *);
                BITSET_WORD *cand_set = BITSET_CALLOC(orig_alloc);
-               if (cand_set) {
-                  util_dynarray_foreach(&hot_blks, agx_block *, hp) {
-                     agx_block *H = *hp;
-                     U_SPARSE_BITSET_FOREACH_SET(&H->live_in, v) {
-                        if (v < orig_alloc &&
-                            u_sparse_bitset_test(&H->live_out, v))
-                           BITSET_SET(cand_set, v);
+
+               /* The hot blocks each value is live through, in hot_blks order:
+                * hot_list[hot_off[v]] .. hot_list[hot_off[v + 1] - 1]. Testing
+                * every hot block's sparse live sets for every candidate costs
+                * candidates x hot blocks tree lookups, which is most of the
+                * compile time of a large spilling shader. */
+               uint32_t *hot_off = calloc(orig_alloc + 1, sizeof(*hot_off));
+               uint32_t *hot_pos = malloc(orig_alloc * sizeof(*hot_pos));
+               BITSET_WORD *out_set = BITSET_CALLOC(orig_alloc);
+               uint32_t *hot_list = NULL;
+               if (cand_set && hot_off && hot_pos && out_set) {
+                  for (unsigned pass = 0; pass < 2; ++pass) {
+                     for (unsigned h = 0; h < nr_hot; ++h) {
+                        agx_block *H = hot[h];
+                        U_SPARSE_BITSET_FOREACH_SET(&H->live_out, v) {
+                           if (v < orig_alloc)
+                              BITSET_SET(out_set, v);
+                        }
+                        U_SPARSE_BITSET_FOREACH_SET(&H->live_in, v) {
+                           if (v >= orig_alloc || !BITSET_TEST(out_set, v))
+                              continue;
+                           if (pass == 0) {
+                              BITSET_SET(cand_set, v);
+                              hot_off[v + 1]++;
+                           } else {
+                              hot_list[hot_pos[v]++] = h;
+                           }
+                        }
+                        U_SPARSE_BITSET_FOREACH_SET(&H->live_out, v) {
+                           if (v < orig_alloc)
+                              BITSET_CLEAR(out_set, v);
+                        }
+                     }
+                     if (pass == 0) {
+                        for (unsigned v = 0; v < orig_alloc; ++v)
+                           hot_off[v + 1] += hot_off[v];
+                        memcpy(hot_pos, hot_off, orig_alloc * sizeof(*hot_pos));
+                        hot_list = malloc(MAX2(hot_off[orig_alloc], 1) *
+                                          sizeof(*hot_list));
+                        if (!hot_list)
+                           break;
                      }
                   }
+               }
+               free(hot_pos);
+               free(out_set);
 
+               /* Hot blocks still over the target. rem_over only decreases. */
+               unsigned nr_over = nr_hot;
+
+               if (cand_set && hot_off && hot_list) {
                   unsigned v;
                   BITSET_FOREACH_SET(v, cand_set, orig_alloc) {
                      if (cb_locked[v] || cb_split[v])
@@ -5707,12 +5751,9 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                      unsigned qh = 0, qt = 0;
                      unsigned hits_hot = 0;
 
-                     util_dynarray_foreach(&hot_blks, agx_block *, hp) {
-                        agx_block *H = *hp;
+                     for (uint32_t k = hot_off[v]; k < hot_off[v + 1]; ++k) {
+                        agx_block *H = hot[hot_list[k]];
                         if (rem_over[H->index] <= 0)
-                           continue;
-                        if (!u_sparse_bitset_test(&H->live_in, v) ||
-                            !u_sparse_bitset_test(&H->live_out, v))
                            continue;
 
                         bool used_in_H = false;
@@ -5866,36 +5907,36 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                      for (unsigned k = 0; k < nr_ssa_srcs; ++k)
                         cb_locked[ssa_srcs[k]] = true;
 
-                     bool any_over_left = false;
-                     util_dynarray_foreach(&hot_blks, agx_block *, hp) {
-                        agx_block *H = *hp;
-                        if (rem_over[H->index] > 0 &&
-                            u_sparse_bitset_test(&H->live_in, v) &&
-                            u_sparse_bitset_test(&H->live_out, v)) {
-                           bool used_in_H = false;
-                           agx_foreach_instr_in_block(H, HI) {
-                              agx_foreach_ssa_src(HI, s) {
-                                 if (HI->src[s].value == v) {
-                                    used_in_H = true;
-                                    break;
-                                 }
-                              }
-                              if (used_in_H)
+                     for (uint32_t k = hot_off[v]; k < hot_off[v + 1]; ++k) {
+                        agx_block *H = hot[hot_list[k]];
+                        if (rem_over[H->index] <= 0)
+                           continue;
+                        bool used_in_H = false;
+                        agx_foreach_instr_in_block(H, HI) {
+                           agx_foreach_ssa_src(HI, s) {
+                              if (HI->src[s].value == v) {
+                                 used_in_H = true;
                                  break;
+                              }
                            }
-                           if (!used_in_H)
-                              rem_over[H->index] -= (signed)ra_size16[v];
+                           if (used_in_H)
+                              break;
                         }
-                        if (rem_over[H->index] > 0)
-                           any_over_left = true;
+                        if (!used_in_H) {
+                           rem_over[H->index] -= (signed)ra_size16[v];
+                           if (rem_over[H->index] <= 0)
+                              nr_over--;
+                        }
                      }
 
-                     if (!any_over_left)
+                     if (!nr_over)
                         break;
                   }
-
-                  free(cand_set);
                }
+
+               free(cand_set);
+               free(hot_off);
+               free(hot_list);
 
                bool commit_cb =
                   util_dynarray_num_elements(&cands, struct cb_cand) > 0;
