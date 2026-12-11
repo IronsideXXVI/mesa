@@ -2708,6 +2708,7 @@ test_g18g_ms_mrt_rgba8_and_sparse(void)
                                 .base = 8, .write_mask = 0xf,
                                 .format = PIPE_FORMAT_R8_UNORM,
                                 .target = 2);
+      agx_preprocess_nir(b.shader);
       struct agx_shader_key key = {
          .dev = agx_gather_device_key(&dev),
          .secondary = true,
