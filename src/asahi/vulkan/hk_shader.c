@@ -11838,7 +11838,8 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
        * pass. */
       unsigned tex_gen = agx_chip_descriptor_generation(dev->dev.chip);
       if (dev->dev.chip == AGX_CHIP_G18G)
-         tex_gen |= AGX_NIR_TEXTURE_IMAGE_SIDEBAND;
+         tex_gen |= AGX_NIR_TEXTURE_GENERATION_G18G |
+                    AGX_NIR_TEXTURE_IMAGE_SIDEBAND;
       if (agx_chip_texture_descriptor_spare_word(dev->dev.chip) &&
           !nir->info.internal)
          tex_gen |= AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT;
