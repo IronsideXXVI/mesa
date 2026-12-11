@@ -2785,8 +2785,7 @@ test_g18g_native_mixed_norm16_eot(void)
       PIPE_FORMAT_R8G8_UINT,
    };
    struct agx_tilebuffer_layout tib =
-      agx_build_tilebuffer_layout_resident(formats, 6, 1, false, 64, 65536,
-                                           2048, 0);
+      agx_build_tilebuffer_layout_g18_mixed(formats, 6);
    CHECK(agx_g18g_native_mixed_epilog_mask(&tib) == BITFIELD_MASK(6));
 
    static const uint8_t class_selector[] = {0x55, 0x15, 0x35, 0x75, 0x95};
