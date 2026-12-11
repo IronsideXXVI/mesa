@@ -5539,22 +5539,21 @@ agx3_g18_msaa4_tile_shader(const agx_context *ctx)
 
 /* Bind the witnessed tile subset: the 1x whole-pixel form and the 2x/4x
  * register-sourced sample mask. Explicit pixel coordinates stay closed. */
-/* Native454/513/567 cover register-sample reloads at each of these tuple
- * widths. RGB565 (B5G6R5_UNORM) widens its MSAA tile load to four F16 lanes
- * (mask 15) and stores three F16 lanes (mask 7) in the same 8-byte sample
- * slot. Keep format and alignment checks shared by encoding and ordering. */
+/* Lane-aligned byte footprint of a G18 2x/4x register-sample tile operation.
+ * Returns 0 if the format, channel mask, or pixel offset alignment is invalid. */
 static unsigned
-agx3_g18_msaa_tile_stride(const agx_instr *I)
+agx3_g18_msaa_tile_bytes(const agx_instr *I)
 {
-   if (I->format == AGX_FORMAT_I32)
-      return I->mask == 1 ? 4 : I->mask == 15 ? 16 : 0;
-   if (I->format == AGX_FORMAT_F16 && I->mask == 7 &&
-       I->op == AGX_OPCODE_ST_TILE)
-      return 8;
-   if (I->mask != 15)
+   const int width = agx3_tile_format_width(I->format);
+   if (width < 0 || I->mask < 1 || I->mask > 15)
       return 0;
-   return I->format == AGX_FORMAT_U8NORM ? 4
-          : I->format == AGX_FORMAT_F16 ? 8 : 0;
+   if ((I->format == AGX_FORMAT_RGB10A2 || I->format == AGX_FORMAT_RGB9E5) &&
+       I->mask != 1)
+      return 0;
+   const unsigned lane_B = 1u << width;
+   if (I->pixel_offset % lane_B)
+      return 0;
+   return (unsigned)util_last_bit(I->mask) * lane_B;
 }
 
 /* LSTCOL carries at most one scoreboard wait bit (common_ok() requires
@@ -5636,9 +5635,7 @@ agx3_emit_tile(struct util_dynarray *emission, enum agx_isa_encoding enc,
     * register form. Native454/513/567 ground raw32 and packed reloads with
     * the same register-sample operand and their corresponding tuple sizes. */
    if (g18_msaa4) {
-      const unsigned stride = agx3_g18_msaa_tile_stride(I);
-      if (!sample_op.reg ||
-          (load && (!stride || (I->pixel_offset % stride))))
+      if (!sample_op.reg || (load && !agx3_g18_msaa_tile_bytes(I)))
          return false;
       sample_op.g17_register = true;
    }
@@ -10701,9 +10698,13 @@ agx3_g18_ms_mrt_background_protocol(agx_context *ctx)
        !ctx->key->g17p_mrt_bg)
       return false;
 
-   unsigned stores = 0, tile_stride = 0;
-   enum agx_format tile_format = AGX_FORMAT_I8;
-   uint8_t target_cov[3] = {0};
+   unsigned stores = 0;
+   struct {
+      uint16_t offset;
+      uint16_t end;
+      uint8_t cov;
+   } targets[AGX_MAX_RTS] = {0};
+   unsigned nr_targets = 0;
 #define G18_BG_REQUIRE(condition) do { \
    if (!(condition)) { \
       if (agx_compiler_debug & AGX_DBG_REFUSE) \
@@ -10733,30 +10734,37 @@ agx3_g18_ms_mrt_background_protocol(agx_context *ctx)
                      I->op != AGX_OPCODE_LD_TILE);
       if (I->op == AGX_OPCODE_ST_TILE) {
          struct agx3_tile_sample sample;
-         unsigned stride = 0;
-         if (I->format == AGX_FORMAT_I32)
-            stride = I->mask == 1 ? 4 : I->mask == 15 ? 16 : 0;
-         else if (I->format == AGX_FORMAT_U8NORM && I->mask == 15)
-            stride = 4;
+         const unsigned bytes = agx3_g18_msaa_tile_bytes(I);
          G18_BG_REQUIRE(I->nr_dests == 0 && I->nr_srcs == 3 &&
-                        stride && (!tile_stride ||
-                                   (tile_stride == stride &&
-                                    tile_format == I->format)) &&
-                        !I->explicit_coords &&
+                        bytes && !I->explicit_coords &&
+                        I->pixel_offset <= UINT8_MAX &&
                         agx_is_null(I->src[2]) &&
                         agx3_tile_sample_operand(I->src[1], &sample) &&
                         sample.reg && sample.value < ARRAY_SIZE(halves));
-         G18_BG_REQUIRE((I->pixel_offset % stride) == 0);
-         const unsigned target = I->pixel_offset / stride;
+         const uint16_t off = I->pixel_offset;
+         const uint16_t end = off + bytes;
+         unsigned target = nr_targets;
+         for (unsigned t = 0; t < nr_targets; ++t) {
+            if (targets[t].offset == off) {
+               G18_BG_REQUIRE(targets[t].end == end);
+               target = t;
+               break;
+            }
+            G18_BG_REQUIRE(end <= targets[t].offset || off >= targets[t].end);
+         }
+         if (target == nr_targets) {
+            G18_BG_REQUIRE(nr_targets < ARRAY_SIZE(targets));
+            targets[nr_targets].offset = off;
+            targets[nr_targets].end = end;
+            targets[nr_targets].cov = 0;
+            nr_targets++;
+         }
          const uint8_t cov = halves[sample.value].coverage;
-         G18_BG_REQUIRE(target < ARRAY_SIZE(target_cov) &&
-                        (cov == full_cov ||
+         G18_BG_REQUIRE((cov == full_cov ||
                          (util_is_power_of_two_nonzero(cov) &&
                           (cov & ~full_cov) == 0)) &&
-                        (target_cov[target] & cov) == 0);
-         target_cov[target] |= cov;
-         tile_stride = stride;
-         tile_format = I->format;
+                        (targets[target].cov & cov) == 0);
+         targets[target].cov |= cov;
          stores++;
          continue;
       }
@@ -10832,13 +10840,10 @@ agx3_g18_ms_mrt_background_protocol(agx_context *ctx)
          halves[reg].coverage = coverage;
       }
    }
-   unsigned targets = 0;
-   for (unsigned t = 0; t < ARRAY_SIZE(target_cov); ++t) {
-      G18_BG_REQUIRE(target_cov[t] == 0 || target_cov[t] == full_cov);
-      if (target_cov[t])
-         targets++;
+   for (unsigned t = 0; t < nr_targets; ++t) {
+      G18_BG_REQUIRE(targets[t].cov == full_cov);
    }
-   G18_BG_REQUIRE(stopped && targets >= 2 && targets <= 3);
+   G18_BG_REQUIRE(stopped && nr_targets >= 2 && nr_targets <= AGX_MAX_RTS);
 #undef G18_BG_REQUIRE
    return true;
 }
@@ -11394,19 +11399,18 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
             I->format == AGX_FORMAT_U8NORM && I->mask >= 1 && I->mask < 15;
          if (g18 && !g18_rg32_store && !g18_partial_store &&
              !g18_native_mixed &&
-             !(g18_ms ? agx3_g18_msaa_tile_stride(I)
+             !(g18_ms ? agx3_g18_msaa_tile_bytes(I)
                       : ((I->format == AGX_FORMAT_U8NORM && I->mask == 15) ||
                          (I->format == AGX_FORMAT_I32 &&
                           (I->mask == 1 || I->mask == 15)))))
             return agx3_g17p_mrt_refused();
          partial_stores |= g18_partial_store;
-         /* A native1130 mixed layout has no common stride: its offsets
-          * follow the attachment-index layout. */
-         if (!g18_native_mixed &&
-             (g18_ms || g18_rg32_store ||
+         /* A native1130 mixed layout or a G18 MSAA MRT layout has per-target
+          * lane-aligned offsets rather than a single common stride. */
+         if (!g18_native_mixed && !g18_ms &&
+             (g18_rg32_store ||
               (g18 && I->format == AGX_FORMAT_I32 && I->mask == 15))) {
-            const unsigned stride =
-               g18_rg32_store ? 8 : agx3_g18_msaa_tile_stride(I);
+            const unsigned stride = g18_rg32_store ? 8 : 16;
             if ((p.ms_tile_stride && p.ms_tile_stride != stride) ||
                 (I->pixel_offset % stride))
                return agx3_g17p_mrt_refused();
@@ -11487,7 +11491,7 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
    /* Native1130: a mixed fragment touches no byte of a target whose write
     * mask is empty, attachment zero's included: in five of the 39 fragments
     * the lowest stored offset is 2..8. Each target keeps its own classes. */
-   if (p.offsets[0] != 0 && !g18_native_mixed && !(g18_ms && p.ms_tile_stride))
+   if (p.offsets[0] != 0 && !g18_native_mixed && !g18_ms)
        return agx3_g17p_mrt_refused();
 
    /* G18's native two-to-eight-target RGBA8 fragments use class 12 for
@@ -11502,13 +11506,10 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
       for (unsigned i = 0; i < p.count; ++i) {
          /* Absent framebuffer slots compact the tile offsets, while native
           * sparse-layout fragments retain their logical target's class.
-          * A native1130 mixed layout fixes each offset itself. */
-         const bool g18_ms_sparse_ok =
-            g18_ms && p.ms_tile_stride &&
-            p.offsets[i] == p.ms_tile_stride * p.targets[i];
-         if ((!g18_native_mixed && !g18_ms_sparse_ok &&
+          * Native1130 mixed layouts and G18 MSAA MRT layouts fix each
+          * target's lane-aligned offset themselves. */
+         if ((!g18_native_mixed && !g18_ms &&
               p.offsets[i] != (p.ms_tile_stride ? p.ms_tile_stride : 4) * i) ||
-             (g18_ms && !g18_ms_sparse_ok && p.targets[i] != i) ||
              p.targets[i] >= AGX_MAX_RTS ||
              (i && p.targets[i] <= p.targets[i - 1]))
             return agx3_g17p_mrt_refused();

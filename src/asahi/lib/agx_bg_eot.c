@@ -453,8 +453,11 @@ agx_compile_background_shader(const struct agx_device *dev,
     * emits its single acquire, without generic per-store class12 releases.
     * Preserve the established single-target MS dependency path above. */
    if (dev->chip == AGX_CHIP_G18G && background_targets >= 2 &&
-       background_targets <= 3 &&
-       util_bitcount(agx_g18g_ms_mrt_mask(&key->tib)) == background_targets)
+       ((background_targets <= 3 &&
+         util_bitcount(agx_g18g_ms_mrt_mask(&key->tib)) == background_targets) ||
+        (key->mixed_mrt &&
+         (key->tib.nr_samples == 2 || key->tib.nr_samples == 4) &&
+         !key->tib.layered && !agx_tilebuffer_spills(&key->tib))))
       compiler_key.fs.ignore_tib_dependencies = true;
    /* A reload binds texture/sampler pointers in u0..7. A mixed G18
     * background must place clear values after both pointers. */
