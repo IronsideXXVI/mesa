@@ -24100,3 +24100,70 @@ TEST_F(AGX3PackBinary, G18GPackedFloatUnpackEncodesAndTranscodes)
       }
    }
 }
+
+TEST_F(AGX3PackBinary, G18GNativeMixedLoadsNarrowChannelMasks)
+{
+   struct Case {
+      enum agx_format format;
+      uint8_t mask;
+      uint8_t stride_B;
+      enum agx_size reg_size;
+      uint8_t channels_m1;
+   };
+   const Case cases[] = {
+      {AGX_FORMAT_U8NORM, 1, 1, AGX_SIZE_16, 0},
+      {AGX_FORMAT_U8NORM, 3, 2, AGX_SIZE_16, 0},
+      {AGX_FORMAT_F16,    1, 2, AGX_SIZE_16, 0},
+      {AGX_FORMAT_F16,    3, 4, AGX_SIZE_16, 1},
+      {AGX_FORMAT_I32,    3, 8, AGX_SIZE_32, 1},
+      {AGX_FORMAT_I32,   15, 16, AGX_SIZE_32, 3},
+   };
+
+   for (const Case &c : cases) {
+      SCOPED_TRACE(::testing::Message()
+                   << "fmt=" << c.format << " mask=" << unsigned(c.mask));
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.g18_native_mixed = true;
+      key.fs.nr_samples = 1;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->agx3_mrt_tile_ops_ordered = true;
+
+      /* Two active targets (e.g. RT1/RT2 in a sparse MRT pass). */
+      const uint16_t off0 = 0;
+      const uint16_t off1 = c.stride_B;
+      BITSET_ZERO(key.g17p_tile_partitions);
+      BITSET_SET(key.g17p_tile_partitions, off0);
+      BITSET_SET(key.g17p_tile_partitions, off1);
+
+      agx_index dst0 = agx_register(0, c.reg_size);
+      dst0.channels_m1 = c.channels_m1;
+      agx_index dst1 = agx_register(8, c.reg_size);
+      dst1.channels_m1 = c.channels_m1;
+
+      agx_ld_tile_to(b, dst1, agx_immediate(0xff), agx_null(),
+                     c.format, c.mask, off1, false, 1);
+      agx_ld_tile_to(b, dst0, agx_immediate(0xff), agx_null(),
+                     c.format, c.mask, off0, false, 0);
+
+      agx_st_tile(b, dst1, agx_immediate(0xff), agx_null(),
+                  c.format, c.mask, off1, false, 1);
+      agx_st_tile(b, dst0, agx_immediate(0xff), agx_null(),
+                  c.format, c.mask, off0, false, 0);
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_GT(bin.size, 0u);
+
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d_tile_reads(
+         &bin, 0, NULL, 0, true, true, &why, &fail_off))
+         << "AGX3D transcode failed at +0x" << std::hex << fail_off << ": "
+         << (why ? why : "?");
+   }
+}
