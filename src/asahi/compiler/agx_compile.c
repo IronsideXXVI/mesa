@@ -23738,6 +23738,12 @@ agx_m5_fragment_remat_better(const struct agx_shader_info *base,
           agx_m5_sampled_sched_better(base, cand);
 }
 
+/* Each optional retry in agx_compile_function() compiles the whole function
+ * again. Past this size one backend compile takes seconds, and a soft-fp64
+ * ray-tracing kernel of 110,805 instructions went through nine of them. Keep
+ * the first program instead; a refused first compile still retries. */
+#define AGX_MAX_TRIAL_INSTRS 65536
+
 static bool
 agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                      struct agx_shader_key *key, struct util_dynarray *binary,
@@ -23790,14 +23796,16 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * unhoisting strictly reduces spills without regressing occupancy. */
    const unsigned max_threads_hoist =
       agx_occupancy_for_register_count(0).max_threads;
+   const bool can_retry =
+      compiled && out->stats.instrs <= AGX_MAX_TRIAL_INSTRS;
    const bool check_compute_hoist =
-      hoist_loads && compiled && (m5_main || agx3b_main) &&
+      hoist_loads && can_retry && (m5_main || agx3b_main) &&
       nir->info.stage == MESA_SHADER_COMPUTE &&
       (agx_occupancy_for_register_count(out->nr_gprs).max_threads <
           max_threads_hoist ||
        agx_spill_ops(&out->stats) > 0);
    const bool retry_unhoist_spill =
-      hoist_loads && compiled && agx3b_main &&
+      hoist_loads && can_retry && agx3b_main &&
       (agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0);
    if ((hoist_loads && !compiled) || check_compute_hoist ||
        retry_unhoist_spill) {
@@ -23878,7 +23886,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 
    if (!compiled)
       return false;
-   if (!retry_remat)
+   if (!retry_remat || out->stats.instrs > AGX_MAX_TRIAL_INSTRS)
       return true;
 
    const unsigned max_threads = agx_occupancy_for_register_count(0).max_threads;
