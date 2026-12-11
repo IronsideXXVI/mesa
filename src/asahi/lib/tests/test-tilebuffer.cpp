@@ -1344,7 +1344,7 @@ TEST(Tilebuffer, G18GNativeMixedEpilogMask)
    EXPECT_EQ(agx_g18g_native_mixed_mask(&tib), 0u);
    EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&tib), 0x7u);
 
-   /* Non-native1130 formats (e.g. sRGB) stay excluded. */
+   /* sRGB RGBA8 is owned by word MRT but admitted by native mixed epilog. */
    enum pipe_format srgb[AGX_MAX_RENDER_TARGETS] = {
       PIPE_FORMAT_R8G8B8A8_SRGB,
       PIPE_FORMAT_R8G8B8A8_SRGB,
@@ -1353,7 +1353,39 @@ TEST(Tilebuffer, G18GNativeMixedEpilogMask)
    struct agx_tilebuffer_layout srgb_tib =
       agx_build_tilebuffer_layout_resident(srgb, 3, 1, false, 64, 65536, 2048,
                                            0);
-   EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&srgb_tib), 0u);
+   EXPECT_EQ(agx_g18g_native_mixed_mask(&srgb_tib), 0u);
+   EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&srgb_tib), 0x7u);
+
+   /* Non-renderable formats stay excluded. */
+   enum pipe_format unsupported[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_R32G32B32_FLOAT,
+   };
+   struct agx_tilebuffer_layout unsupported_tib =
+      agx_build_tilebuffer_layout_resident(unsupported, 2, 1, false, 64, 65536,
+                                           2048, 0);
+   EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&unsupported_tib), 0u);
+
+   /* SNORM, 16-bit UNORM/SNORM, narrow sRGB, B10G10R10A2 and swizzled 16-bit
+    * packed UNORM formats match both masks and map to their EOT classes. */
+   enum pipe_format extra[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8_SNORM,
+      PIPE_FORMAT_R8_SRGB,
+      PIPE_FORMAT_R16_UNORM,
+      PIPE_FORMAT_R16G16_SNORM,
+      PIPE_FORMAT_B10G10R10A2_UNORM,
+      PIPE_FORMAT_A4R4G4B4_UNORM,
+   };
+   struct agx_tilebuffer_layout extra_tib =
+      agx_build_tilebuffer_layout_g18_mixed(extra, 6);
+   EXPECT_EQ(agx_g18g_native_mixed_mask(&extra_tib), 0x3fu);
+   EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&extra_tib), 0x3fu);
+   EXPECT_EQ(agx_g18g_native_mixed_eot_class(PIPE_FORMAT_R8_SNORM), 3);
+   EXPECT_EQ(agx_g18g_native_mixed_eot_class(PIPE_FORMAT_R8_SRGB), 3);
+   EXPECT_EQ(agx_g18g_native_mixed_eot_class(PIPE_FORMAT_R16_UNORM), 4);
+   EXPECT_EQ(agx_g18g_native_mixed_eot_class(PIPE_FORMAT_R16G16_SNORM), 4);
+   EXPECT_EQ(agx_g18g_native_mixed_eot_class(PIPE_FORMAT_B10G10R10A2_UNORM), 3);
+   EXPECT_EQ(agx_g18g_native_mixed_eot_class(PIPE_FORMAT_A4R4G4B4_UNORM), 1);
 
    /* Layered and multisample layouts stay excluded. */
    struct agx_tilebuffer_layout layered_tib =

@@ -10879,9 +10879,7 @@ agx3_stage_runs_as_kernel(mesa_shader_stage stage)
  *    (R11G11B10F reaches the tile as its raw W32 word);
  *  - lldcol: framebuffer-fetch channel masks accepted by
  *    agx3_tile_load_g18_mixed() -- masks 1, 3 and 15 at 8-, 16- and 32-bit
- *    lanes, plus mask 7 at 16-bit lanes.
- *
- * Signed or 16-bit normalized tile formats and sRGB bytes have no witness. */
+ *    lanes, plus mask 7 at 16-bit lanes. */
 static bool
 agx3_g18_native_mixed_tile_form(const agx_instr *I)
 {
@@ -10904,11 +10902,16 @@ agx3_g18_native_mixed_tile_form(const agx_instr *I)
 
    switch (I->format) {
    case AGX_FORMAT_RGB10A2:
+   case AGX_FORMAT_RGB9E5:
       return I->mask == 1;
    case AGX_FORMAT_I8:
    case AGX_FORMAT_U8NORM:
+   case AGX_FORMAT_S8NORM:
+   case AGX_FORMAT_SRGBA8:
    case AGX_FORMAT_I16:
    case AGX_FORMAT_F16:
+   case AGX_FORMAT_U16NORM:
+   case AGX_FORMAT_S16NORM:
    case AGX_FORMAT_I32:
       break;
    default:

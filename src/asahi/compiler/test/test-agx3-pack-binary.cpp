@@ -24111,12 +24111,16 @@ TEST_F(AGX3PackBinary, G18GNativeMixedLoadsNarrowChannelMasks)
       uint8_t channels_m1;
    };
    const Case cases[] = {
-      {AGX_FORMAT_U8NORM, 1, 1, AGX_SIZE_16, 0},
-      {AGX_FORMAT_U8NORM, 3, 2, AGX_SIZE_16, 0},
-      {AGX_FORMAT_F16,    1, 2, AGX_SIZE_16, 0},
-      {AGX_FORMAT_F16,    3, 4, AGX_SIZE_16, 1},
-      {AGX_FORMAT_I32,    3, 8, AGX_SIZE_32, 1},
-      {AGX_FORMAT_I32,   15, 16, AGX_SIZE_32, 3},
+      {AGX_FORMAT_U8NORM,  1,  1, AGX_SIZE_16, 0},
+      {AGX_FORMAT_U8NORM,  3,  2, AGX_SIZE_16, 0},
+      {AGX_FORMAT_S8NORM,  1,  1, AGX_SIZE_16, 0},
+      {AGX_FORMAT_SRGBA8,  3,  2, AGX_SIZE_16, 0},
+      {AGX_FORMAT_F16,     1,  2, AGX_SIZE_16, 0},
+      {AGX_FORMAT_F16,     3,  4, AGX_SIZE_16, 1},
+      {AGX_FORMAT_U16NORM, 1,  2, AGX_SIZE_16, 0},
+      {AGX_FORMAT_S16NORM, 15, 8, AGX_SIZE_16, 3},
+      {AGX_FORMAT_I32,     3,  8, AGX_SIZE_32, 1},
+      {AGX_FORMAT_I32,    15, 16, AGX_SIZE_32, 3},
    };
 
    for (const Case &c : cases) {

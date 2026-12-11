@@ -995,7 +995,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
           * RGB10A2 and R11G11B10F) in all 39 workloads. Each class has its
           * IMGWBLK selector; only R11G11B10F differs from the G17P selector
           * table, whose W32 raw-word choice (0x35) is f29 = 2. */
-         static const uint8_t class_selector[] = {0x55, 0x15, 0x35, 0x75};
+         static const uint8_t class_selector[] = {0x55, 0x15, 0x35, 0x75, 0x95};
          for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt) {
             if (key->op[rt] == AGX_EOT_STORE) {
                const enum pipe_format format = key->tib.logical_format[rt];
