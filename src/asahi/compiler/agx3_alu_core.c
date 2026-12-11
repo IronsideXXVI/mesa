@@ -3727,9 +3727,9 @@ agx3_alu_shift_reg(enum agx3_mnemonic mnemonic, enum agx_isa_encoding enc,
    return agx3_bind_compose(enc, mnemonic, 0, base, nb, fields, n, out, len);
 }
 
-/* G18G (M6), which compiles as agx3c: the all-half register shift below
- * half 128, with the shift count's cache hint (f40). Used by
- * agx3_alu_sll_reg_g18g and agx3_alu_srl_reg_g18g. */
+/* G18G (M6), which compiles as agx3c: the all-half register shift across the
+ * full 8-bit register file (0..255), with the shift count's cache hint (f40).
+ * Used by agx3_alu_sll_reg_g18g and agx3_alu_srl_reg_g18g. */
 static bool
 agx3_alu_shift_reg_g18g(enum agx3_mnemonic mnemonic, enum agx_isa_encoding enc,
                         uint16_t dest, bool dest_16, bool dest_cache,
@@ -3738,7 +3738,7 @@ agx3_alu_shift_reg_g18g(enum agx3_mnemonic mnemonic, enum agx_isa_encoding enc,
                         uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
    const bool gpu1 = enc == AGX_ISA_ENCODING_AGX3C;
-   const unsigned limit = gpu1 ? 128 : 256;
+   const unsigned limit = 256;
    if ((enc != AGX_ISA_ENCODING_AGX3B && !gpu1) || !src || !src_16 ||
        !hints || !out || !len ||
        (gpu1 && (!dest_16 || !src_16[0] || !src_16[1])) ||
