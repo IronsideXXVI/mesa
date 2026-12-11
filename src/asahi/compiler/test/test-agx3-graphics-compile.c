@@ -10446,6 +10446,78 @@ test_g18g_multisample_a2c_sample_mask(void)
    return ok;
 }
 
+static nir_shader *
+build_g18g_two_storage_images_cs(bool load, uint32_t second_offset_B)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      "G18G storage images entry limit");
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   const uint32_t first_offset_B = load ? 0u : 32u;
+   nir_def *coord = nir_imm_ivec4(&b, 0, 0, 0, 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *zero16 = nir_imm_intN_t(&b, 0, 16);
+   nir_def *h0 = nir_bindless_image_agx(&b, nir_imm_int(&b, first_offset_B),
+                                        .desc_set = 0);
+   nir_def *h1 = nir_bindless_image_agx(&b, nir_imm_int(&b, second_offset_B),
+                                        .desc_set = 0);
+   if (load) {
+      nir_def *v0 = nir_bindless_image_load(
+         &b, 4, 32, h0, coord, zero, zero, .image_dim = GLSL_SAMPLER_DIM_2D,
+         .image_array = false, .format = PIPE_FORMAT_R32_UINT,
+         .dest_type = nir_type_uint32);
+      nir_def *v1 = nir_bindless_image_load(
+         &b, 4, 32, h1, coord, zero, zero, .image_dim = GLSL_SAMPLER_DIM_2D,
+         .image_array = false, .format = PIPE_FORMAT_R32_UINT,
+         .dest_type = nir_type_uint32);
+      nir_store_global(&b, nir_iadd(&b, v0, v1), nir_imm_int64(&b, 0x1000));
+   } else {
+      nir_def *val = nir_imm_ivec4(&b, 1, 2, 3, 4);
+      nir_bindless_image_store(&b, h0, coord, zero, val, zero16,
+                               .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .image_array = false,
+                               .format = PIPE_FORMAT_R32_UINT,
+                               .src_type = nir_type_uint32);
+      nir_bindless_image_store(&b, h1, coord, zero, val, zero16,
+                               .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .image_array = false,
+                               .format = PIPE_FORMAT_R32_UINT,
+                               .src_type = nir_type_uint32);
+   }
+   return b.shader;
+}
+
+static bool
+test_g18g_storage_images_entry_limit(void)
+{
+   static const struct {
+      bool load;
+      uint32_t second_offset_B;
+      bool expect_lowered;
+   } cases[] = {
+      /* Stores: key = offset - 32, entry = (key - base) / 32 + 1. */
+      {false, 480u, true},  /* key=448 -> entry 15: fits in 0..15 */
+      {false, 512u, false}, /* key=480 -> entry 16: exceeds 15, must decline */
+      /* Loads: key = offset, entry = (key - base) / 32. */
+      {true, 480u, true},   /* key=480 -> entry 15: fits in 0..15 */
+      {true, 512u, false},  /* key=512 -> entry 16: exceeds 15, must decline */
+   };
+
+   bool ok = true;
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      nir_shader *nir = build_g18g_two_storage_images_cs(
+         cases[i].load, cases[i].second_offset_B);
+      struct agx_g17p_storage_image_binding binding = {0};
+      const bool lowered = agx_nir_lower_g18g_storage_images(nir, &binding);
+      ok &= lowered == cases[i].expect_lowered;
+      ralloc_free(nir);
+   }
+   return ok;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -10940,6 +11012,7 @@ main(int argc, char **argv)
    RUN(test_agx3c_vbo_packed_zero_select);
    RUN(test_g18g_texture_gather_offsets);
    RUN(test_g18g_multisample_a2c_sample_mask);
+   RUN(test_g18g_storage_images_entry_limit);
 #undef RUN
 
    for (unsigned e = 0; e < ARRAY_SIZE(encodings); ++e) {
