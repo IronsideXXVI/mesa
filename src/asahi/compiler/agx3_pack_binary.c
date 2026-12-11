@@ -6606,9 +6606,11 @@ agx3_map_atomic_op(enum agx_atomic_opc in, enum agx3_atomic_op *out)
 
 /* Translate Mesa's global atomic IR into the fully witnessed 32-bit AGX3
  * family.  The address lowering represents a constant byte displacement as a
- * 32-bit element index; fold it back into the signed byte-offset field when it
- * fits, matching Apple.  AGX3b returned atomics are physically in-place, so
- * only an RA-coalesced value/result pair is accepted on that encoding. */
+ * 32-bit element index; fold it back into the signed byte-offset field, the
+ * only immediate address atomicdev has, matching Apple (the optimizer keeps an
+ * index that does not fit in a register).  AGX3b returned atomics are
+ * physically in-place, so only an RA-coalesced value/result pair is accepted
+ * on that encoding. */
 
 static bool
 agx3_translate_device_atomic(const agx_instr *I,
@@ -6676,14 +6678,10 @@ agx3_translate_device_atomic(const agx_instr *I,
           index.value > UINT16_MAX)
          return false;
       const uint64_t byte_offset = (uint64_t)index.value << 2;
-      if (byte_offset <= INT16_MAX) {
-         d->index_kind = AGX3_ATOMIC_INDEX_IMMEDIATE;
-         d->byte_offset = byte_offset;
-      } else {
-         d->index_kind = AGX3_ATOMIC_INDEX_IMMEDIATE;
-         d->index = index.value;
-         d->index_shift = 2;
-      }
+      if (byte_offset > INT16_MAX)
+         return false;
+      d->index_kind = AGX3_ATOMIC_INDEX_IMMEDIATE;
+      d->byte_offset = byte_offset;
    } else if (agx3_src_is_register(index) && index.size == AGX_SIZE_32 &&
               !index.kill && !(index.cache && index.discard) &&
               (index.value & 1) == 0) {

@@ -3858,6 +3858,55 @@ TEST_F(AGX3PackBinary, DeviceAtomicFoldsElementOffsetToBytes)
    EXPECT_EQ(pack(b), want);
 }
 
+/* A 32-bit device atomic at a constant element index above 8191 has a byte
+ * displacement past INT16_MAX, so the index must stay in a register. Index
+ * 8191 still folds into the displacement. */
+TEST_F(AGX3PackBinary, DeviceAtomicLargeConstantIndexEndToEnd)
+{
+   const struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      bool agx3d;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   };
+
+   for (const auto &t : targets) {
+      for (bool ret : {false, true}) {
+         for (uint32_t index : {8191u, 8192u, 16383u}) {
+            SCOPED_TRACE(testing::Message() << "chip " << t.chip << " ret "
+                                            << ret << " index " << index);
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "atomic_large_index");
+            nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+            nir_def *old = nir_global_atomic(
+               &b, 32, nir_iadd_imm(&b, base, index * 4ull),
+               nir_imm_int(&b, 1), .atomic_op = nir_atomic_op_iadd);
+            if (ret)
+               nir_store_global(&b, old, base, .align_mul = 4);
+            b.shader->info.workgroup_size[0] = 32;
+            b.shader->info.workgroup_size[1] = 1;
+            b.shader->info.workgroup_size[2] = 1;
+
+            agx_shader_key k = {};
+            k.dev.encoding = t.enc;
+            k.dev.chip = t.chip;
+            k.dev.emit_agx3d = t.agx3d;
+            k.no_preamble = true;
+            k.reserved_preamble = 16;
+
+            agx_preprocess_nir(b.shader);
+            agx_shader_part part = {};
+            EXPECT_TRUE(agx_compile_shader_nir(b.shader, &k, &part));
+            free(part.binary);
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
 TEST_F(AGX3PackBinary, DeviceAtomicMapsPostRaDiscardHints)
 {
    for (int e = 0; e < 2; ++e) {
