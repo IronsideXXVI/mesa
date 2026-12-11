@@ -590,6 +590,7 @@ agx3_tile_load(enum agx_isa_encoding enc, uint16_t dest,
        (enc != AGX_ISA_ENCODING_AGX3C || !sample.reg ||
         (width != AGX3_TILE_W8 && width != AGX3_TILE_W16 &&
          width != AGX3_TILE_W32) ||
+        (chan_mask != 1 && chan_mask != 3 && chan_mask != 15) ||
         (tile_off % (1u << width))))
       return false;
 

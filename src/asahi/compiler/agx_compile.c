@@ -17163,6 +17163,8 @@ agx3_order_g18_msaa_tile_ops(agx_context *ctx)
       if (!lane_B || I->mask < 1 || I->mask > 15 ||
           ((I->format == AGX_FORMAT_RGB10A2 || I->format == AGX_FORMAT_RGB9E5) &&
            I->mask != 1) ||
+          (I->format == AGX_FORMAT_F16 && I->mask == 7 &&
+           (I->op == AGX_OPCODE_LD_TILE || (I->pixel_offset % 8))) ||
           I->explicit_coords || (I->pixel_offset % lane_B) ||
           I->pixel_offset >= AGX_G17P_MAX_BYTES_PER_SAMPLE)
          AGX3_ORDER_REFUSE();

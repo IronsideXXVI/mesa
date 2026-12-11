@@ -5540,7 +5540,9 @@ agx3_g18_msaa4_tile_shader(const agx_context *ctx)
 /* Bind the witnessed tile subset: the 1x whole-pixel form and the 2x/4x
  * register-sourced sample mask. Explicit pixel coordinates stay closed. */
 /* Lane-aligned byte footprint of a G18 2x/4x register-sample tile operation.
- * Returns 0 if the format, channel mask, or pixel offset alignment is invalid. */
+ * Returns 0 if the format, channel mask, or pixel offset alignment is invalid.
+ * RGB565 (F16 mask 7) keeps its 8-byte sample slot alignment and widened
+ * mask=15 load guard (G18GRGB565MultisampleBlendStrideGuards). */
 static unsigned
 agx3_g18_msaa_tile_bytes(const agx_instr *I)
 {
@@ -5550,6 +5552,11 @@ agx3_g18_msaa_tile_bytes(const agx_instr *I)
    if ((I->format == AGX_FORMAT_RGB10A2 || I->format == AGX_FORMAT_RGB9E5) &&
        I->mask != 1)
       return 0;
+   if (I->format == AGX_FORMAT_F16 && I->mask == 7) {
+      if (I->op == AGX_OPCODE_LD_TILE || (I->pixel_offset % 8))
+         return 0;
+      return 8;
+   }
    const unsigned lane_B = 1u << width;
    if (I->pixel_offset % lane_B)
       return 0;
