@@ -10702,7 +10702,8 @@ agx3_g18_ms_mrt_background_protocol(agx_context *ctx)
        !ctx->key->g17p_mrt_bg)
       return false;
 
-   unsigned stores = 0, tile_stride = 0;
+   unsigned stores = 0, tile_stride = 0, targets = 0;
+   enum agx_format tile_format = AGX_FORMAT_I8;
 #define G18_BG_REQUIRE(condition) do { \
    if (!(condition)) { \
       if (agx_compiler_debug & AGX_DBG_REFUSE) \
@@ -10729,19 +10730,39 @@ agx3_g18_ms_mrt_background_protocol(agx_context *ctx)
       G18_BG_REQUIRE(!agx3_is_cf_op(I) && I->op != AGX_OPCODE_WAIT_PIX &&
                      I->op != AGX_OPCODE_SIGNAL_PIX &&
                      I->op != AGX_OPCODE_LD_TILE);
-       if (I->op == AGX_OPCODE_ST_TILE) {
-          struct agx3_tile_sample sample;
-          const unsigned stride = I->mask == 1 ? 4 : I->mask == 15 ? 16 : 0;
-          G18_BG_REQUIRE(stores < samples * 3 && I->nr_dests == 0 &&
-                         I->nr_srcs == 3 && I->format == AGX_FORMAT_I32 &&
-                         stride && (!tile_stride || tile_stride == stride) &&
-                         !I->explicit_coords &&
-                         agx_is_null(I->src[2]) &&
-                         I->pixel_offset == (stores % 3) * stride &&
-                         agx3_tile_sample_operand(I->src[1], &sample) &&
-                         sample.reg && sample.value < ARRAY_SIZE(halves));
-          G18_BG_REQUIRE(halves[sample.value].coverage == BITFIELD_BIT(stores / 3));
-          tile_stride = stride;
+      if (I->op == AGX_OPCODE_ST_TILE) {
+         struct agx3_tile_sample sample;
+         unsigned stride = 0;
+         if (I->format == AGX_FORMAT_I32)
+            stride = I->mask == 1 ? 4 : I->mask == 15 ? 16 : 0;
+         else if (I->format == AGX_FORMAT_U8NORM && I->mask == 15)
+            stride = 4;
+         G18_BG_REQUIRE(I->nr_dests == 0 && I->nr_srcs == 3 &&
+                        stride && (!tile_stride ||
+                                   (tile_stride == stride &&
+                                    tile_format == I->format)) &&
+                        !I->explicit_coords &&
+                        agx_is_null(I->src[2]) &&
+                        agx3_tile_sample_operand(I->src[1], &sample) &&
+                        sample.reg && sample.value < ARRAY_SIZE(halves));
+         const uint8_t cov = halves[sample.value].coverage;
+         if (!targets) {
+            if (cov == BITFIELD_BIT(0)) {
+               G18_BG_REQUIRE(stores < 3 &&
+                              I->pixel_offset == stores * stride);
+            } else {
+               G18_BG_REQUIRE(stores >= 2 && stores <= 3 &&
+                              cov == BITFIELD_BIT(1) && I->pixel_offset == 0);
+               targets = stores;
+            }
+         }
+         if (targets) {
+            G18_BG_REQUIRE(stores < samples * targets &&
+                           I->pixel_offset == (stores % targets) * stride &&
+                           cov == BITFIELD_BIT(stores / targets));
+         }
+         tile_stride = stride;
+         tile_format = I->format;
          stores++;
          continue;
       }
@@ -10817,7 +10838,8 @@ agx3_g18_ms_mrt_background_protocol(agx_context *ctx)
          halves[reg].coverage = coverage;
       }
    }
-   G18_BG_REQUIRE(stopped && stores == samples * 3);
+   G18_BG_REQUIRE(stopped && targets >= 2 && targets <= 3 &&
+                  stores == samples * targets);
 #undef G18_BG_REQUIRE
    return true;
 }
@@ -11466,7 +11488,7 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
    /* Native1130: a mixed fragment touches no byte of a target whose write
     * mask is empty, attachment zero's included: in five of the 39 fragments
     * the lowest stored offset is 2..8. Each target keeps its own classes. */
-   if (p.offsets[0] != 0 && !g18_native_mixed)
+   if (p.offsets[0] != 0 && !g18_native_mixed && !(g18_ms && p.ms_tile_stride))
        return agx3_g17p_mrt_refused();
 
    /* G18's native two-to-eight-target RGBA8 fragments use class 12 for
@@ -11482,9 +11504,13 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
          /* Absent framebuffer slots compact the tile offsets, while native
           * sparse-layout fragments retain their logical target's class.
           * A native1130 mixed layout fixes each offset itself. */
-         if ((!g18_native_mixed &&
+         const bool g18_ms_sparse_ok =
+            g18_ms && p.ms_tile_stride &&
+            p.offsets[i] == p.ms_tile_stride * p.targets[i];
+         if ((!g18_native_mixed && !g18_ms_sparse_ok &&
               p.offsets[i] != (p.ms_tile_stride ? p.ms_tile_stride : 4) * i) ||
-             (g18_ms && p.targets[i] != i) || p.targets[i] >= AGX_MAX_RTS ||
+             (g18_ms && !g18_ms_sparse_ok && p.targets[i] != i) ||
+             p.targets[i] >= AGX_MAX_RTS ||
              (i && p.targets[i] <= p.targets[i - 1]))
             return agx3_g17p_mrt_refused();
       }
@@ -11942,7 +11968,7 @@ agx3_g17p_multi_eot_count(const agx_context *ctx)
       return false;
    if (g18) {
       if (mixed_count < 2 ||
-          (ctx->key->g17p_rt0_eot_multisample && mixed_count != 3))
+          (ctx->key->g17p_rt0_eot_multisample && mixed_count > 3))
          return false;
       for (unsigned rt = 0; rt < mixed_count; ++rt) {
          /* Native1121 (run 1130): 16-bit-lane targets store with IMGWBLK
@@ -11958,7 +11984,8 @@ agx3_g17p_multi_eot_count(const agx_context *ctx)
                ctx->key->g18_native_mixed))
             return false;
          if (ctx->key->g17p_rt0_eot_multisample &&
-             ctx->key->g17p_mrt_eot_selectors[rt] != 0x35)
+             ctx->key->g17p_mrt_eot_selectors[rt] != 0x35 &&
+             ctx->key->g17p_mrt_eot_selectors[rt] != 0x75)
             return false;
       }
    }
@@ -13053,7 +13080,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       uint8_t program[sizeof(rgba8_eot_8)];
       memcpy(program, programs[multi_eot_count].code, size);
       for (unsigned rt = 0; rt < multi_eot_count; ++rt) {
-         if (ctx->key->g17p_mrt_eot_selectors[rt] == 0x75)
+         const uint8_t selector = ctx->key->g17p_mrt_eot_selectors[rt];
+         if (selector == 0x75 && !ctx->key->g17p_rt0_eot_multisample)
             continue;
          /* Native427's R32-word programs change IMGWBLK field29 (3 -> 2).
           * Native464's complete three-target MS program additionally changes
@@ -13069,16 +13097,17 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          uint64_t fields[AGX3_MAX_FIELDS];
          const int32_t form =
             agx3_decode(&agx3c_table, program + offset, 12, AGX3_MN_imgwblk, fields);
-         const uint8_t selector = ctx->key->g17p_mrt_eot_selectors[rt];
          /* Native1130 (run 1139): 8-bit integer lanes (selector 0x55) store
           * with f29 = 0 in the 39 workloads' end-of-tile programs, which are
           * otherwise these programs byte for byte. */
          const bool native_mixed_i8 = selector == 0x55 &&
                                       ctx->key->g18_native_mixed;
          if (form < 0 || fields[29] != 3 || fields[30] != 1 ||
-             (selector != 0x35 && !native_mixed_i8 && selector != 0x15))
+             (selector != 0x75 && selector != 0x35 && !native_mixed_i8 &&
+              selector != 0x15))
             return false;
-         fields[29] = selector == 0x15 ? 1 : native_mixed_i8 ? 0 : 2;
+         if (selector != 0x75)
+            fields[29] = selector == 0x15 ? 1 : native_mixed_i8 ? 0 : 2;
          if (ctx->key->g17p_rt0_eot_multisample)
             fields[30] = 2;
          if (!agx3_compose(&agx3c_table, form, fields, program + offset))
